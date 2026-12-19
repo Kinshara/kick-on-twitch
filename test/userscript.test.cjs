@@ -1,0 +1,300 @@
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const vm = require('node:vm');
+const fs = require('node:fs');
+const source = fs.readFileSync('kick-on-twitch.user.js', 'utf8');
+const tick = () => new Promise(resolve => setImmediate(resolve));
+const live = { is_live: true, playback_url: 'https://a.live-video.net/live.m3u8' };
+
+class Element extends EventTarget {
+  children = [];
+  style = {};
+  classList = { add() {}, remove() {}, toggle() {} };
+  get isConnected() { return this.root || !!this.parentNode?.isConnected; }
+  get parentElement() { return this.parentNode; }
+  get firstChild() { return this.children[0]; }
+  appendChild(child) {
+    child.remove();
+    this.children.push(child);
+    child.parentNode = this;
+    return child;
+  }
+  removeChild(child) {
+    this.children.splice(this.children.indexOf(child), 1);
+    child.parentNode = null;
+  }
+  remove() { this.parentNode?.removeChild(this); }
+  find(id) {
+    if (this.id === id) return this;
+    for (const child of this.children) {
+      const found = child.find(id);
+      if (found) return found;
+    }
+  }
+  click() { this.dispatchEvent(new Event('click')); }
+  pause() { this.paused = true; }
+  async play() {
+    if (this.allowPlayback && !this.allowPlayback(this.muted)) {
+      throw new DOMException('Autoplay blocked', 'NotAllowedError');
+    }
+    this.paused = false;
+    this.dispatchEvent(new Event('playing'));
+  }
+  setAttribute() {}
+  removeAttribute() {}
+  load() {}
+  canPlayType() { return 'maybe'; }
+}
+
+async function browser(storage = {}, allowPlayback) {
+  const document = new Element();
+  document.root = true;
+  let player = document.appendChild(new Element());
+  const video = player.appendChild(new Element());
+  Object.assign(video, { muted: true, paused: true });
+  player.querySelector = () => video;
+  const get = id => document.find('ks-' + id);
+  Object.assign(document, {
+    head: document.appendChild(new Element()),
+    createElement: tag => {
+      const element = new Element();
+      if (tag === 'video') element.allowPlayback = allowPlayback;
+      return element;
+    },
+    createElementNS: () => new Element(),
+    querySelector: () => player, contains: el => el.isConnected,
+    getElementById: id => document.find(id), visibilityState: 'visible',
+  });
+  const requests = [], timers = new Map();
+  const location = { pathname: '/one' };
+  const history = { pushState() {}, replaceState() {} };
+  const observers = new Map();
+  class Observer {
+    constructor(callback) { this.callback = callback; }
+    observe(node) { observers.set(this, node); }
+    disconnect() { observers.delete(this); }
+  }
+  async function replacePlayer() {
+    const previous = player;
+    previous.remove();
+    player = document.appendChild(new Element());
+    const replacement = player.appendChild(new Element());
+    player.querySelector = () => replacement;
+    for (const [observer, node] of [...observers]) {
+      if (node === document) observer.callback();
+    }
+    await tick();
+  }
+  class Hls {
+    static DefaultConfig = { loader: class {
+      stats = { loading: {} };
+      destroy() {}
+    } };
+    static Events = { MANIFEST_PARSED: 'manifest', ERROR: 'error' };
+    static isSupported() { return true; }
+    constructor(config) { Hls.instance = this; Hls.Loader = config.loader; }
+    on(name, fn) { this[name] = fn; }
+    loadSource() {}
+    attachMedia() { this.manifest(); }
+    destroy() {}
+  }
+  vm.runInNewContext(source, {
+    document, location, history, window: new EventTarget(), Hls, URL, performance,
+    getComputedStyle: () => ({}), ResizeObserver: Observer, MutationObserver: Observer,
+    GM_getResourceURL: () => 'blob:test', fetch: async () => ({ ok: true, text: () => '' }),
+    GM_xmlhttpRequest: req => { requests.push(req); return { abort() {} }; },
+    GM_getValue: (key, fallback) => storage[key] ?? fallback,
+    GM_setValue: (key, value) => { storage[key] = value; },
+    setTimeout(fn, delay) { timers.set(fn, delay); return fn; },
+    clearTimeout: fn => timers.delete(fn),
+    setInterval(fn) { Hls.poll = fn; return fn; }, clearInterval() {},
+  });
+  await tick();
+  async function reply(data, status = 200) {
+    requests.shift().onload({ status, responseText: JSON.stringify(data) });
+    await tick();
+  }
+  async function go(channel) {
+    location.pathname = '/' + channel;
+    history.pushState();
+    await tick();
+  }
+  return { get, requests, reply, go, video, Hls, timers, storage, replacePlayer };
+}
+
+test('starts with saved audio when permitted, without a second click', async () => {
+  const attempts = [];
+  const { get, reply } = await browser({}, muted => attempts.push(muted));
+  await reply(live);
+  assert.deepEqual(attempts, [false]);
+  assert.equal(get('overlay-video').paused, false);
+  assert.ok(!get('click-prompt'));
+});
+
+test('audio restrictions trigger muted autoplay without changing saved settings', async () => {
+  const storage = {};
+  const { get, reply } = await browser(storage, muted => muted);
+  await reply(live);
+  assert.equal(get('overlay-video').muted, true);
+  assert.equal(get('badge-label').textContent, 'KICK');
+  assert.ok(!get('click-prompt'));
+  assert.equal(storage.ksVolume, undefined);
+});
+
+test('when all autoplay is blocked, a click retries with the saved sound preference', async () => {
+  let allowed = false;
+  const { get, reply } = await browser({}, () => allowed);
+  await reply(live);
+  allowed = true;
+  get('click-prompt').click();
+  await tick();
+  assert.ok(!get('click-prompt'));
+  assert.equal(get('overlay-video').muted, false);
+  assert.equal(get('badge-label').textContent, 'KICK');
+});
+
+test('player replacement restores controls and preserves the session override', async () => {
+  const { get, reply, replacePlayer, requests } = await browser();
+  await reply({ is_live: false });
+  await replacePlayer();
+  assert.ok(get('edit-btn'));
+  await reply(live);
+  get('twitch-btn').click();
+  await replacePlayer();
+  assert.equal(get('twitch-btn').textContent, 'Use Kick');
+  assert.equal(requests.length, 0);
+});
+
+test('switching to Twitch preserves the panel, paused state and mute', async () => {
+  const { reply, get, video } = await browser();
+  await reply(live);
+  assert.equal(get('badge-label').textContent, 'KICK');
+  get('twitch-btn').click();
+  assert.equal(get('twitch-btn').textContent, 'Use Kick');
+  assert.ok(video.muted && video.paused);
+  assert.equal(video.style.visibility, undefined);
+  get('twitch-btn').click();
+  await tick();
+  assert.ok(get('overlay-video'));
+});
+
+test('navigation starts a new lookup immediately and ignores late results', async () => {
+  const { go, requests, reply, get } = await browser();
+  await go('constructor');
+  assert.match(requests[1].url, /channels\/constructor$/);
+  await reply(live);
+  assert.ok(!get('overlay-video'));
+  await reply({ livestream: null });
+  assert.ok(get('offline-badge'));
+  assert.ok(get('edit-btn'));
+});
+
+test('switching off during startup cancels mounting', async () => {
+  const { get, reply } = await browser();
+  get('twitch-btn').click();
+  await reply(live);
+  assert.ok(!get('overlay-video'));
+});
+
+test('polls bypass cache, tolerate unknown status and restore playing Twitch on offline', async () => {
+  const { Hls, requests, get, reply, video } = await browser();
+  video.muted = video.paused = false;
+  await reply(live);
+  for (const status of [429, 500, 200]) {
+    const pending = Hls.poll();
+    await reply({}, status);
+    await pending;
+    assert.ok(get('overlay-video'));
+  }
+  const pending = Hls.poll();
+  requests.shift().ontimeout();
+  await pending;
+  assert.ok(get('overlay-video'));
+  const end = Hls.poll();
+  await reply({ is_live: false });
+  await end;
+  assert.ok(!get('overlay-video'));
+  assert.ok(!video.paused && !video.muted);
+});
+
+test('old channel poll cannot end a new stream', async () => {
+  const { Hls, requests, reply, go, get } = await browser();
+  await reply(live);
+  const pending = Hls.poll();
+  const old = requests.shift();
+  await go('two');
+  await reply(live);
+  old.onload({ status: 200, responseText: '{"is_live":false}' });
+  await pending;
+  assert.ok(get('overlay-video'));
+});
+
+test('mute supersedes pending slider write and teardown cancels retry', async () => {
+  const { Hls, get, reply, timers, storage } = await browser();
+  await reply(live);
+  const slider = get('vol-slider');
+  slider.value = '0.3';
+  slider.dispatchEvent(new Event('input'));
+  get('mute-btn').click();
+  assert.deepEqual(JSON.parse(storage.ksVolume), { volume: 0.3, muted: true });
+  assert.ok(![...timers.values()].includes(200));
+  Hls.instance.error(null, { fatal: true });
+  assert.ok([...timers.values()].includes(2500));
+  get('twitch-btn').click();
+  assert.ok(![...timers.values()].includes(2500));
+});
+
+test('loader uses requested binary type, rejects HTTP redirects and ignores aborted loads', async () => {
+  const { Hls, requests, reply } = await browser();
+  await reply(live);
+  const context = { url: 'https://cdn.kick.com/key', responseType: 'arraybuffer' };
+  let failures = 0;
+  const callbacks = { onError() { failures++; }, onSuccess: assert.fail };
+  const loader = new Hls.Loader();
+  loader.load(context, {}, callbacks);
+  const req = requests.shift();
+  assert.equal(req.responseType, 'arraybuffer');
+  req.onload({ status: 200, finalUrl: 'http://cdn.kick.com/key', response: 'abc' });
+  assert.equal(failures, 1);
+  const next = new Hls.Loader();
+  next.load(context, {}, callbacks);
+  next.destroy();
+  requests.shift().onerror();
+  assert.equal(failures, 1);
+});
+
+test('saving an offline mapping loads the new user and Auto restores the channel', async () => {
+  const { get, reply, requests, storage } = await browser();
+  await reply({ is_live: false });
+  get('username-input').value = ' Alternate ';
+  get('save-btn').click();
+  await tick();
+  assert.deepEqual(JSON.parse(storage.channelMappings), { one: 'alternate' });
+  assert.match(requests[0].url, /channels\/alternate$/);
+  await reply(live);
+  get('clear-btn').click();
+  await tick();
+  assert.equal(storage.channelMappings, '{}');
+  assert.match(requests[0].url, /channels\/one$/);
+});
+
+test('native playback uses saved settings and restores Twitch on media error', async () => {
+  const { get, Hls, reply, video } = await browser({ ksVolume: '{"volume":0.4,"muted":true}' });
+  Hls.isSupported = () => false;
+  await reply(live);
+  const native = get('overlay-video');
+  assert.equal(native.volume, 0.4);
+  assert.ok(native.muted);
+  assert.equal(native.src, live.playback_url);
+  native.dispatchEvent(new Event('error'));
+  assert.ok(!get('overlay-video'));
+  assert.ok(video.muted && video.paused);
+});
+
+test('rejects credential-bearing URLs and lookalike hosts', async () => {
+  for (const host of ['user@cdn.kick.com', 'kick.com.invalid']) {
+    const { get, reply } = await browser();
+    await reply({ is_live: true, playback_url: 'https://' + host + '/stream.m3u8' });
+    assert.ok(!get('overlay-video'));
+  }
+});

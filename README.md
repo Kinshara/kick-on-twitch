@@ -1,4 +1,4 @@
-# Kick on Twitch
+# <img src="icon.svg" width="32" alt=""> Kick on Twitch
 
 A userscript that replaces the Twitch video player with a live Kick stream, keeping Twitch chat, emotes, and the rest of the UI fully intact. Ideal for multistream setups where a streamer is live on both platforms at once.
 
@@ -7,7 +7,7 @@ A userscript that replaces the Twitch video player with a live Kick stream, keep
 - Watch the Kick feed while staying in Twitch chat with everyone else
 - Automatically tries to match the Twitch channel name to the same username on Kick
 - Set a custom Kick username per channel when names differ, saved permanently
-- Falls back silently to Twitch if the Kick stream is offline
+- Keeps Twitch playing and briefly shows a badge if Kick reports the channel is offline
 - Detects when a Kick stream ends and switches back to Twitch automatically
 - Re-initialises correctly after expanding Twitch's mini player
 - Persists your volume and mute state across sessions
@@ -35,10 +35,10 @@ Your manager will notify you automatically when a new version is published.
 
 Navigate to any channel on Twitch. The script checks Kick automatically:
 
-- If the streamer is live on Kick under the same username, the Kick stream loads immediately
+- If the streamer is live on Kick under the same username, playback starts automatically using your saved volume and mute settings. If the browser blocks audio, the video starts muted without changing your saved preference. A play prompt appears only when the browser also blocks muted autoplay.
 - If the Kick username differs from Twitch, hover over the player and click the **✎** button to set it
 - A badge in the top-left of the player shows **KICK** (green) or **TWITCH** (grey) so you always know which stream is playing
-- Click **Use Twitch** to switch back for the current session without removing your saved mapping
+- Click **Use Twitch** to restore the previous Twitch playback and mute state. Hover again and click **Use Kick** to switch back. Changing channels clears this override.
 
 ### Setting a custom username
 
@@ -53,14 +53,16 @@ To remove a mapping and go back to auto-matching, open the same form and click *
 
 The script calls the Kick public API to check whether the channel is live and retrieve the HLS stream URL. It then mounts a `<video>` overlay on top of the Twitch player and feeds the HLS stream through [hls.js](https://github.com/video-dev/hls.js), loaded from a CDN with an SRI integrity hash. The Twitch video element is hidden but kept in the DOM so Twitch's React app does not break.
 
-All network requests to Kick's CDN go through `GM_xmlhttpRequest`, which is required to satisfy Kick's CORS policy. Every request URL is validated against an allowlist of known Kick and AWS IVS hostnames before being fetched.
+The hls.js loader uses `GM_xmlhttpRequest` for CDN requests. It checks the initial HTTPS URL against the Kick and AWS IVS allowlist and validates the final URL reported by the userscript manager before accepting data. That final check happens after redirects. With native HLS playback, the browser handles playlist and segment requests directly.
+
+During playback the script checks Kick every five minutes. An offline response switches back to Twitch. Timeouts, HTTP errors and unrecognized responses leave a working stream alone. Fatal hls.js errors have a separate retry path.
 
 Channel mappings and volume state are persisted locally in your browser via your userscript manager.
 
 ## Troubleshooting
 
 **Stream not loading or stuck on Twitch**
-Check the Kick username is correct using the ✎ button. If names match and it still does not load, open the browser console and look for `[KickSwap]` warnings. If you see repeated warnings about the API response shape, check `https://kick.com/api/v1/channels/<username>` directly to see if the structure has changed.
+Check the Kick username using the ✎ button. If names match, look for `[KickSwap]` warnings in the browser console. For an unexpected API response, check `https://kick.com/api/v1/channels/<username>` directly. Remove any signed stream URLs before sharing logs.
 
 **Stream switches back to Twitch unexpectedly**
 The stream token may have expired mid-session. The script retries once automatically. If it keeps happening, open the browser console and look for `[KickSwap]` error messages.
@@ -73,6 +75,22 @@ Volume and mute state are saved via your userscript manager's storage. If they a
 
 **Permission prompt for network access**
 If your userscript manager asks for permission to contact external hosts when installing, this is expected. The script requests access to `kick.com`, `cdn.kick.com`, and `live-video.net` (including subdomains) to fetch stream data and HLS video segments.
+
+## Development checks
+
+Run these commands from the repository root with Node.js 24. No package installation is needed.
+
+```sh
+node --check kick-on-twitch.user.js
+node --test
+```
+
+The tests simulate the DOM, hls.js, storage and network callbacks. Before releasing, check these cases in a userscript manager with real streams.
+
+1. Hover over an offline player, save a live mapping and verify the new video plays with chat visible.
+2. Switch to Twitch and back while muted. Check that the controls remain accessible and audio never doubles.
+3. Navigate quickly between channels during startup. Check that the last channel wins.
+4. Check fullscreen, theatre mode, player replacement during ads and recovery after a background tab becomes visible.
 
 ## License
 

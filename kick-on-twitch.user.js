@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Kick on Twitch
 // @namespace    https://github.com/Kinshara/kick-on-twitch
-// @version      3.9.6
+// @version      3.9.7
 // @description  Watch Kick streams inside Twitch - chat, emotes and UI stay intact. Auto-matches channels, persists your settings, and switches back automatically when a stream ends. Requires Tampermonkey or Violentmonkey.
 // @author       Kinshara
 // @license      MIT
@@ -10,7 +10,7 @@
 // @updateURL    https://github.com/Kinshara/kick-on-twitch/releases/latest/download/kick-on-twitch.user.js
 // @downloadURL  https://github.com/Kinshara/kick-on-twitch/releases/latest/download/kick-on-twitch.user.js
 // @match        https://www.twitch.tv/*
-// @icon         data:image/svg+xml,%3Csvg width='64' height='64' viewBox='0 0 64 64' xmlns='http://www.w3.org/2000/svg'%3E%3Crect x='6' y='7' width='52' height='37' rx='4' fill='%23220a3a' stroke='%239146FF' stroke-width='4'/%3E%3Crect x='28' y='44' width='8' height='5' fill='%239146FF'/%3E%3Crect x='18' y='48' width='28' height='3' rx='1.5' fill='%239146FF'/%3E%3Cpolygon points='24%2C16 24%2C36 43%2C26' fill='%2353FC18'/%3E%3C%2Fsvg%3E
+// @icon         data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHdpZHRoPSIxMjgiIGhlaWdodD0iMTI4IiB2aWV3Qm94PSIwIDAgNjQgNjQiPjx0aXRsZT5LaWNrIG9uIFR3aXRjaCDigJQgU3RhY2s8L3RpdGxlPjxwYXRoIGZpbGw9IiM5MzI2RkYiIGQ9Ik01NCAxNGgyYTYgNiAwIDAgMSA2IDZ2MjRhNiA2IDAgMCAxLTYgNmgtMWwtMTAgOXYtOUgxNmE2IDYgMCAwIDEtNi02di0xaDM1YTkgOSAwIDAgMCA5LTlaIi8+PHJlY3QgeD0iMiIgeT0iNCIgd2lkdGg9IjQ5IiBoZWlnaHQ9IjM2IiByeD0iNiIgZmlsbD0iIzk0RkExOSIvPjxwYXRoIGZpbGw9IiMxMDBDMTgiIGQ9Ik0yMSAxMy41cTAtMi4zIDItMS4xbDEzIDguMnEyLjIgMS40IDAgMi44bC0xMyA4LjJxLTIgMS4yLTItMS4xWiIvPjwvc3ZnPg==
 // @grant        GM_xmlhttpRequest
 // @grant        GM_setValue
 // @grant        GM_getValue
@@ -87,8 +87,6 @@
 //   hostnames are ever fetched, and redirect destinations are re-validated before
 //   success is reported (see onload handler).
 //
-// NOTE — @connect * covers all CDN hostnames Kick uses (deeply-nested AWS IVS
-// subdomains change per-stream; a wildcard is the only reliable approach).
 // If Kick adds a new CDN provider, add its apex domain to KICK_CDN_HOSTS below.
 // GmLoader's per-request host check is the meaningful enforcement layer.
 
@@ -172,13 +170,6 @@
   const SESSION_CACHE_MAX = 20;   // max channels to keep in memory cache
   const MAPPINGS_MAX      = 200;  // max entries persisted to GM storage (evicts oldest on overflow)
   const RETRY_DELAY_MS   = 2500;  // pause before re-init after a fatal HLS error
-  // Consecutive null-result threshold before emitting an API-shape warning
-  const API_WARN_THRESHOLD = 3;
-  // How often to poll Kick's API while the stream is active to detect a clean stream-end.
-  // The cache TTL matches this interval deliberately: a successful live-check re-caches
-  // the result, so the *next* scheduled check will always hit a stale (just-expired) or
-  // absent entry and make a fresh API call — meaning we never miss a stream-end because
-  // of a long-lived cache hit.
   const LIVE_CHECK_INTERVAL_MS      = 5 * 60 * 1000;  // 5 minutes
   // Minimum gap between visibility-triggered rechecks (prevents API hammering on rapid tab-switching)
   const VISIBILITY_RECHECK_COOLDOWN = 30 * 1000;       // 30 seconds
@@ -239,12 +230,15 @@
   let currentChannel    = null;  // Twitch username currently on screen
   let currentKickUser   = null;  // resolved Kick username for currentChannel
   let knownTwitchVideo  = null;  // reference to the Twitch <video> element we hid, used to detect ad swaps
-  let sessionCache      = {};    // keyed by kick username; evicted via LRU order
-  let sessionCacheOrder = [];    // insertion-order keys for LRU eviction
+  const sessionCache = Object.create(null);
+  const sessionCacheOrder = []; // FIFO eviction
   let uiPanel           = null;
+  let panelObserver     = null;
   let isKickActive        = false;
   let disabledForSession  = false; // true when user has clicked "Use Twitch" toggle; clears on channel nav
-  let apiNullStreak       = 0;     // counts consecutive API non-live / bad-shape results
+  let generation = 0;
+  let retryTimer = null;
+  let twitchState = null;
   let liveCheckTimer      = null;  // setInterval handle for periodic live-status polling
   let lastVisibilityRecheck = 0;   // Date.now() of last visibility-triggered API recheck
   let initInProgress      = false; // true while initKickSwap is awaiting; blocks concurrent calls
@@ -302,11 +296,7 @@
     } catch (e) { console.debug('[KickSwap] loadVolume: corrupt storage value, using defaults', e); return { volume: 1, muted: false }; }
   }
 
-  // loadVolumeCached shares a single promise across all callers so there is
-  // only ever one GM storage read per page load. Caching the promise (not just
-  // the resolved value) means a second caller that arrives before the first has
-  // resolved still gets the same pending promise rather than firing a second
-  // GM read — eliminating the race between buildControlBar and startHlsPlayback.
+  // Rapid channel changes can share an in-flight settings read.
   let volumeCache        = null;  // resolved value, set once GM read completes
   let volumeCachePromise = null;  // the single shared promise
   function loadVolumeCached() {
@@ -317,12 +307,13 @@
   }
 
   function saveVolume(volume, muted) {
-    volumeCache        = { volume, muted };
-    // Resolve to the new value immediately so loadVolumeCached callers that
-    // arrive before the next GM read always get the updated state, not a
-    // stale re-read triggered by a null promise.
-    volumeCachePromise = Promise.resolve(volumeCache);
-    GM_setValue('ksVolume', JSON.stringify({ volume, muted }));
+    clearTimeout(_saveVolumeTimer);
+    volumeCache = { volume, muted };
+    try {
+      GM_setValue('ksVolume', JSON.stringify(volumeCache));
+    } catch {
+      console.warn('[KickSwap] Could not persist volume settings.');
+    }
   }
 
   // saveVolumeDebounced is used by the slider's input handler to avoid firing
@@ -330,6 +321,7 @@
   // interactions (mute button, keyboard) call saveVolume directly.
   let _saveVolumeTimer = null;
   function saveVolumeDebounced(volume, muted) {
+    volumeCache = { volume, muted };
     clearTimeout(_saveVolumeTimer);
     _saveVolumeTimer = setTimeout(() => saveVolume(volume, muted), 200);
   }
@@ -381,14 +373,17 @@
     return USERNAME_RE.test(trimmed) ? trimmed : null;
   }
 
-  function validateHlsUrl(url) {
+  function allowedCdnUrl(url) {
     try {
       const parsed = new URL(url);
-      if (parsed.protocol !== 'https:') return null;
-      if (!parsed.pathname.endsWith('.m3u8')) return null;
-      const hostOk = KICK_CDN_HOSTS.some(h => parsed.hostname === h || parsed.hostname.endsWith('.' + h));
-      return hostOk ? url : null;
+      if (parsed.protocol !== 'https:' || parsed.username || parsed.password) return null;
+      return KICK_CDN_HOSTS.some(h => parsed.hostname === h || parsed.hostname.endsWith('.' + h))
+        ? parsed : null;
     } catch { return null; }
+  }
+
+  function validateHlsUrl(url) {
+    return allowedCdnUrl(url)?.pathname.endsWith('.m3u8') ? url : null;
   }
 
   // ── Redact helper (finding F7) ────────────────────────────────────────────
@@ -401,9 +396,7 @@
       const p = new URL(url);
       return p.origin + p.pathname;
     } catch {
-      // If the input isn't a valid URL (e.g. already a partial string from
-      // an error object), truncate at 120 chars to bound log size.
-      return String(url).slice(0, 120);
+      return '[invalid URL]';
     }
   }
 
@@ -411,7 +404,7 @@
     try {
       if (!data || typeof data !== 'object') return null;
       const isLive      = data.is_live ?? data.livestream?.is_live;
-      if (!isLive) return null;
+      if (isLive !== true && isLive !== 1) return null;
       const playbackUrl = data.playback_url ?? data.livestream?.playback_url;
       if (typeof playbackUrl !== 'string') return null;
       const safeUrl = validateHlsUrl(playbackUrl);
@@ -459,7 +452,7 @@
   // don't have it handy. When the container is already known, use
   // getTwitchVideoIn(container) to skip the redundant querySelector chain.
   function getTwitchVideoIn(container) {
-    return container ? container.querySelector('video') : null;
+    return container?.querySelector('video:not(#ks-overlay-video)') ?? null;
   }
 
   function getTwitchVideo() {
@@ -499,19 +492,13 @@
   async function loadMappings() {
     if (mappingsCache !== null) return mappingsCache;
     try {
-      const raw    = await GM_getValue('channelMappings', '{}');
-      // GM_getValue can return undefined on a cold start in some Tampermonkey
-      // builds on Chrome even when a default is supplied. Guard before parsing.
-      if (raw === undefined || raw === null) { mappingsCache = {}; return {}; }
+      const raw = await GM_getValue('channelMappings', '{}');
+      if (raw == null) return (mappingsCache = Object.create(null));
       const parsed = JSON.parse(String(raw));
-      // Guard: parsed must be a plain object — not an array, null, or primitive.
-      // If the stored value has been corrupted or written by another code path
-      // with the wrong shape, treat it as an empty mapping and reset storage
-      // rather than letting Object.entries() throw or iterate unexpectedly.
       if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) {
-        throw new Error('channelMappings: unexpected storage shape');
+        throw new SyntaxError('channelMappings: unexpected storage shape');
       }
-      const clean  = {};
+      const clean = Object.create(null);
       for (const [k, v] of Object.entries(parsed)) {
         const sk = sanitiseUsername(k);
         const sv = sanitiseUsername(v);
@@ -519,20 +506,24 @@
       }
       mappingsCache = clean;
       return clean;
-    } catch {
-      // Storage value is corrupt or structurally invalid — reset it so the
-      // failure doesn't repeat on every subsequent page load.
-      mappingsCache = {};
-      GM_setValue('channelMappings', '{}');
-      return {};
+    } catch (error) {
+      if (error instanceof SyntaxError) mappingsCache = Object.create(null);
+      console.warn('[KickSwap] Unable to read channel mappings. Using auto-match.');
+      return mappingsCache ?? Object.create(null);
     }
+  }
+
+  async function editableMappings() {
+    const mappings = await loadMappings();
+    if (!mappingsCache) throw new Error('Mapping storage unavailable');
+    return Object.assign(Object.create(null), mappings);
   }
 
   async function saveMapping(twitchUser, kickUser) {
     const sk = sanitiseUsername(twitchUser);
     const sv = sanitiseUsername(kickUser);
     if (!sk || !sv) return;
-    const mappings = await loadMappings();
+    const mappings = await editableMappings();
     mappings[sk] = sv;
     // Evict oldest entries if the store has grown beyond the cap. Object.keys
     // preserves insertion order in V8 (and per spec for string keys), so the
@@ -543,25 +534,27 @@
       const toRemove = keys.slice(0, keys.length - MAPPINGS_MAX);
       for (const k of toRemove) delete mappings[k];
     }
-    mappingsCache = mappings;
     await GM_setValue('channelMappings', JSON.stringify(mappings));
+    mappingsCache = mappings;
   }
 
   async function removeMapping(twitchUser) {
     const sk = sanitiseUsername(twitchUser);
     if (!sk) return;
-    const mappings = await loadMappings();
+    const mappings = await editableMappings();
     delete mappings[sk];
-    mappingsCache = mappings;
     await GM_setValue('channelMappings', JSON.stringify(mappings));
+    mappingsCache = mappings;
   }
 
   // ─── Kick API ─────────────────────────────────────────────────────────────
-  function fetchKickHlsUrl(kickUsername) {
+  // A URL means live, null means confirmed offline, undefined means unknown.
+  function fetchKickHlsUrl(kickUsername, refresh = false) {
+    const requestGeneration = generation;
     const safe = sanitiseUsername(kickUsername);
     if (!safe) return Promise.resolve(null);
 
-    const cached = cacheGet(safe);
+    const cached = !refresh && cacheGet(safe);
     if (cached) return Promise.resolve(cached.hlsUrl);
 
     return new Promise((resolve) => {
@@ -572,32 +565,31 @@
         timeout: 8000,
         onload(response) {
           // Respect rate-limiting — back off silently, don't cache
-          if (response.status === 429) {
-            console.warn('[KickSwap] Kick API rate-limited (429). Backing off.');
-            resolve(null);
-            return;
+          if (generation !== requestGeneration) return resolve();
+          if (response.status !== 200) {
+            console.warn('[KickSwap] Kick status unavailable, HTTP', response.status);
+            return resolve();
           }
           try {
-            const data   = JSON.parse(response.responseText);
+            const data = JSON.parse(response.responseText);
+            const live = data?.is_live ?? data?.livestream?.is_live;
+            if (live === false || live === 0 ||
+                (data?.is_live == null && data?.livestream === null)) {
+              cacheDelete(safe);
+              return resolve(null);
+            }
             const result = parseKickApiResponse(data);
             if (result) {
-              apiNullStreak = 0;
               cacheSet(safe, { hlsUrl: result.hlsUrl, fetchedAt: Date.now() });
-              resolve(result.hlsUrl);
-            } else {
-              apiNullStreak++;
-              if (apiNullStreak >= API_WARN_THRESHOLD) {
-                console.warn(
-                  `[KickSwap] Kick API returned no usable stream ${apiNullStreak} times in a row. ` +
-                  'The API response shape may have changed — check kick.com/api/v1/channels/:name.'
-                );
-              }
-              resolve(null);
+              return resolve(result.hlsUrl);
             }
-          } catch (e) { console.debug('[KickSwap] fetchKickHlsUrl: failed to parse API response', e); resolve(null); }
+          } catch { /* Invalid JSON gives no reliable live status. */ }
+          console.warn('[KickSwap] Unexpected Kick API response.');
+          resolve();
         },
-        onerror()   { resolve(null); },
-        ontimeout() { resolve(null); },
+        onerror: () => resolve(),
+        ontimeout: () => resolve(),
+        onabort: () => resolve(),
       });
     });
   }
@@ -694,32 +686,14 @@
       load(context, config, callbacks) {
         const { url } = context;
 
-        // Security: validate every URL hls.js asks us to fetch — not just the
-        // top-level manifest. Segment and sub-playlist URLs from a compromised
-        // manifest could otherwise redirect us outside the allowlist.
-        // We allow any pathname here (not just .m3u8) because segments use
-        // .ts / .mp4 / .m4s extensions; the manifest URL was already validated
-        // in parseKickApiResponse before it ever reached hls.js.
-        let parsedUrl;
-        try { parsedUrl = new URL(url); } catch {
-          callbacks.onError({ code: 0, text: 'GmLoader: invalid URL' }, context, null, null);
+        this.context = context;
+        const stats = this.stats;
+        stats.loading.start = performance.now();
+        if (!allowedCdnUrl(url)) {
+          callbacks.onError({ code: 0, text: 'Blocked CDN URL' }, context, null, stats);
           return;
         }
-        if (parsedUrl.protocol !== 'https:') {
-          callbacks.onError({ code: 0, text: 'GmLoader: non-HTTPS URL blocked' }, context, null, null);
-          return;
-        }
-        const hostAllowed = KICK_CDN_HOSTS.some(
-          h => parsedUrl.hostname === h || parsedUrl.hostname.endsWith('.' + h)
-        );
-        if (!hostAllowed) {
-          // redactUrl strips the query string to avoid leaking signed tokens (finding F7).
-          console.warn(`[KickSwap] GmLoader blocked request to disallowed host: ${redactUrl(url)}`);
-          callbacks.onError({ code: 0, text: 'GmLoader: host not in allowlist' }, context, null, null);
-          return;
-        }
-
-        const isSegment = /\.(ts|mp4|m4s|fmp4|cmfv|cmfa|cmft)(\?|$)/.test(url);
+        const isSegment = context.responseType === 'arraybuffer';
 
         // SECURITY NOTE (finding F3): Origin + Referer spoofing is required for
         // Kick's CDN to accept HLS requests. This is scoped to GmLoader (HLS
@@ -733,6 +707,7 @@
           timeout:      15000,
 
           onload: (response) => {
+            if (stats.aborted) return;
             this._gmRequest = null;
 
             // ── Redirect destination validation (finding F4) ──────────────
@@ -741,31 +716,15 @@
             // would otherwise be silently accepted because the request itself
             // was initiated against an allowlisted URL.
             const finalUrl = response.finalUrl || url;
-            if (finalUrl !== url) {
-              let parsedFinal;
-              try { parsedFinal = new URL(finalUrl); } catch {
-                console.warn('[KickSwap] GmLoader: could not parse redirect destination — blocking.');
-                callbacks.onError({ code: 0, text: 'GmLoader: unparseable redirect destination' }, context, null, null);
-                return;
-              }
-              const finalHostAllowed = KICK_CDN_HOSTS.some(
-                h => parsedFinal.hostname === h || parsedFinal.hostname.endsWith('.' + h)
-              );
-              if (!finalHostAllowed) {
-                // redactUrl strips query string — no signed tokens in logs (finding F7).
-                console.warn(
-                  `[KickSwap] GmLoader blocked redirect to off-allowlist host: ${redactUrl(finalUrl)}` +
-                  ` (redirected from ${redactUrl(url)})`
-                );
-                callbacks.onError({ code: 0, text: 'GmLoader: redirect destination not in allowlist' }, context, null, null);
-                return;
-              }
+            if (!allowedCdnUrl(finalUrl)) {
+              callbacks.onError({ code: 0, text: 'Blocked CDN redirect' }, context, null, stats);
+              return;
             }
 
             if (response.status < 200 || response.status >= 300) {
               // redactUrl strips query string — no signed tokens in logs (finding F7).
               console.warn(`[KickSwap] GmLoader: HTTP ${response.status} for ${redactUrl(url)}`);
-              callbacks.onError({ code: response.status, text: response.statusText }, context, null, response.responseText);
+              callbacks.onError({ code: response.status, text: response.statusText }, context, null, stats);
               return;
             }
 
@@ -783,7 +742,7 @@
               const ct = rawCt ? rawCt.trim().toLowerCase() : null;
               if (ct && !HLS_MANIFEST_CONTENT_TYPES.has(ct)) {
                 console.warn(`[KickSwap] GmLoader: unexpected Content-Type for manifest: "${ct}" — blocking.`);
-                callbacks.onError({ code: 0, text: `GmLoader: unexpected manifest Content-Type: ${ct}` }, context, null, null);
+                callbacks.onError({ code: 0, text: `GmLoader: unexpected manifest Content-Type: ${ct}` }, context, null, stats);
                 return;
               }
               // If ct is null (header absent or unparseable), we allow the response
@@ -797,46 +756,45 @@
             // TextEncoder (which encodes as UTF-8 and corrupts bytes > 0x7F in
             // binary .ts/.mp4 segments, producing corrupted video frames).
             let segmentData = response.response;
-            if (isSegment && !(segmentData instanceof ArrayBuffer)) {
-              try {
-                const str = typeof segmentData === 'string' ? segmentData : String(segmentData);
-                const buf = new Uint8Array(str.length);
-                for (let i = 0; i < str.length; i++) buf[i] = str.charCodeAt(i) & 0xff;
-                segmentData = buf.buffer;
-              } catch {
-                segmentData = new ArrayBuffer(0);
-              }
+            if (isSegment && typeof segmentData === 'string') {
+              const bytes = new Uint8Array(segmentData.length);
+              for (let i = 0; i < bytes.length; i++) bytes[i] = segmentData.charCodeAt(i);
+              segmentData = bytes.buffer;
             }
-
-            const dataSize = isSegment ? segmentData.byteLength : response.responseText.length;
-            const stats = {
-              aborted: false, loaded: dataSize, total: 0,
-              retry: 0, chunkCount: 0, bwEstimate: 0,
-              loading: { start: 0, first: 0, end: performance.now() },
-              parsing: { start: 0, end: 0 },
-              buffering: { start: 0, first: 0, end: 0 },
-            };
+            if (isSegment ? typeof segmentData?.byteLength !== 'number' : typeof response.responseText !== 'string') {
+              callbacks.onError({ code: 0, text: 'Missing HLS data' }, context, null, stats);
+              return;
+            }
+            stats.loaded = stats.total = isSegment ? segmentData.byteLength : response.responseText.length;
+            stats.loading.first = stats.loading.end = performance.now();
             callbacks.onSuccess(
               { url: finalUrl, data: isSegment ? segmentData : response.responseText },
               stats, context, null
             );
           },
-          onerror:   (err) => {
+          onerror: () => {
+            if (stats.aborted) return;
             this._gmRequest = null;
-            // redactUrl strips query string — no signed tokens in logs (finding F7).
-            console.warn('[KickSwap] GmLoader: GM request error for', redactUrl(url), err);
-            callbacks.onError({ code: 0, text: 'GM request error' }, context, null, null);
+            console.warn('[KickSwap] GM request error for', redactUrl(url));
+            callbacks.onError({ code: 0, text: 'GM request error' }, context, null, stats);
           },
           ontimeout: () => {
+            if (stats.aborted) return;
             this._gmRequest = null;
             console.warn('[KickSwap] GmLoader: GM request timeout for', redactUrl(url));
-            callbacks.onTimeout({ code: 0, text: 'GM request timeout' }, context, null);
+            callbacks.onTimeout(stats, context, null);
           },
         });
       }
 
+      destroy() {
+        this.abort();
+        super.destroy();
+      }
+
       abort() {
         if (this._gmRequest) {
+          this.stats.aborted = true;
           try { this._gmRequest.abort(); } catch {}
           this._gmRequest = null;
         }
@@ -848,6 +806,11 @@
 
   // ─── Player ───────────────────────────────────────────────────────────────
   function destroyKickPlayer() {
+    generation++;
+    initInProgress = false;
+    clearTimeout(retryTimer);
+    retryTimer = null;
+    document.getElementById('ks-offline-badge')?.remove();
     for (const { target, type, fn, capture } of cleanupListeners) {
       try { target.removeEventListener(type, fn, !!capture); } catch {}
     }
@@ -858,17 +821,27 @@
     _autoShowTimer = null;
 
     if (liveCheckTimer)   { clearInterval(liveCheckTimer); liveCheckTimer = null; }
-    if (hlsInstance)      { try { hlsInstance.destroy(); }        catch {} hlsInstance      = null; }
+    const previousHls = hlsInstance;
+    hlsInstance = null;
+    try { previousHls?.destroy(); } catch {}
     if (resizeObserver)   { try { resizeObserver.disconnect(); }   catch {} resizeObserver   = null; }
     if (watchdogObserver) { try { watchdogObserver.disconnect(); } catch {} watchdogObserver = null; }
     if (theatreObserver)  { try { theatreObserver.disconnect(); }  catch {} theatreObserver  = null; }
 
     if (overlayContainer && overlayContainer.parentNode) {
+      if (uiPanel?.parentNode === overlayContainer) {
+        overlayContainer.parentNode.appendChild(uiPanel);
+        uiPanel.classList.remove('ks-visible');
+      }
       overlayContainer.parentNode.removeChild(overlayContainer);
+    }
+    if (overlayVideo) {
+      overlayVideo.pause();
+      overlayVideo.removeAttribute('src');
+      overlayVideo.load();
     }
     overlayContainer = null;
     overlayVideo     = null;
-    knownTwitchVideo = null;
     syncVolUI        = null;
     isKickActive     = false;
 
@@ -886,18 +859,22 @@
     cleanupListeners.push({ target, type, fn, capture: !!capture });
   }
 
+  function hideTwitchVideo(video) {
+    knownTwitchVideo = video;
+    twitchState = { muted: video.muted, paused: video.paused, visibility: video.style.visibility };
+    video.style.visibility = 'hidden';
+    video.muted = true;
+    video.pause();
+  }
+
   function restoreTwitchVideo() {
-    const v = getTwitchVideo();
-    if (!v) return;
-    v.style.visibility = '';
-    // Click Twitch's own mute button first if the video is muted, so their
-    // React UI reflects the actual mute state (avoids a "stuck muted" icon).
-    if (v.muted) {
-      const muteBtn = document.querySelector('[data-a-target="player-mute-unmute-button"]');
-      if (muteBtn) try { muteBtn.click(); } catch {}
-    }
-    v.muted = false;
-    v.play().catch(() => {});
+    const video = knownTwitchVideo;
+    if (!video) return;
+    knownTwitchVideo = null;
+    video.style.visibility = twitchState.visibility;
+    video.muted = twitchState.muted;
+    if (!twitchState.paused && video.isConnected) video.play().catch(() => {});
+    twitchState = null;
   }
 
   // ─── Stream-ended toast ───────────────────────────────────────────────────
@@ -917,40 +894,7 @@
 
   function startHlsPlayback(hlsUrl) {
     if (!overlayVideo) return;
-
-    // Safari / native HLS fallback
-    // Re-validate the URL here rather than relying on the caller to have done so,
-    // making the safety guarantee locally verifiable regardless of call site.
-    if (!Hls.isSupported()) {
-      const safeSrc = validateHlsUrl(hlsUrl);
-      if (safeSrc && overlayVideo.canPlayType('application/vnd.apple.mpegurl')) {
-        const { volume, muted: savedMuted } = volumeCache || { volume: 1, muted: false };
-        overlayVideo.src    = safeSrc;
-        overlayVideo.volume = volume;
-        overlayVideo.muted  = savedMuted;
-        if (syncVolUI) syncVolUI(volume, savedMuted);
-        overlayVideo.play().then(() => {
-          isKickActive = true;
-          updateUiBadge();
-          autoShowControls();
-        }).catch(() => {});
-      }
-      return;
-    }
-
-    hlsInstance = new Hls({ ...HLS_CONFIG, loader: GmLoader });
-
-    // MANIFEST_PARSED must be registered synchronously before loadSource() so
-    // it is never missed. Volume is read from volumeCache directly — it is
-    // always populated by the time we get here because mountOverlay calls
-    // buildControlBar() which calls loadVolumeCached(), and _initKickSwap
-    // awaits loadMappings() before calling mountOverlay, giving the GM read
-    // time to settle. Fallback to safe defaults if for any reason the cache
-    // is still null.
-    // Call flow for autoplay:
-    //   MANIFEST_PARSED → doPlay
-    //     → play() resolves  → isKickActive = true, removeClickPrompt
-    //     → play() rejects   → showClickPrompt → (user clicks) → doPlay
+    const video = overlayVideo;
     const removeClickPrompt = () => {
       const p = document.getElementById('ks-click-prompt');
       if (p && p.parentNode) p.parentNode.removeChild(p);
@@ -963,46 +907,65 @@
       prompt.appendChild(makeIcon('play'));
       prompt.addEventListener('click', () => {
         removeClickPrompt();
+        video.muted = volumeCache.muted;
         doPlay();
       }, { once: true });
       overlayContainer.appendChild(prompt);
     };
 
-    const doPlay = () => {
-      if (!overlayVideo) return;
-      const { volume, muted: savedMuted } = volumeCache || { volume: 1, muted: false };
-      // play() is always called while muted=true — guaranteed to succeed under
-      // every browser autoplay policy. The real saved mute/volume state is
-      // restored only after the promise resolves so the browser never sees an
-      // unmuted autoplay attempt.
-      overlayVideo.muted = true;
-      overlayVideo.play().then(() => {
-        isKickActive    = true;
-        hlsRetryCount   = 0;   // playback succeeded — reset so token expiry later still gets a retry
-        if (overlayVideo) {
-          overlayVideo.volume = volume;
-          overlayVideo.muted  = savedMuted;
+    // A site visit may allow muted playback only. Keep that restriction local
+    // to this video so the next channel still uses the viewer's preference.
+    video.volume = volumeCache.volume;
+    video.muted = volumeCache.muted;
+    addTrackedListener(video, 'playing', () => {
+      if (video !== overlayVideo || isKickActive) return;
+      isKickActive = true;
+      hlsRetryCount = 0;
+      syncVolUI?.(video.volume, video.muted);
+      updateUiBadge();
+      autoShowControls();
+      removeClickPrompt();
+    });
+
+    const doPlay = async () => {
+      if (video !== overlayVideo) return;
+      try {
+        await video.play();
+      } catch (error) {
+        if (video !== overlayVideo || error.name === 'AbortError') return;
+        if (error.name !== 'NotAllowedError') {
+          console.warn('[KickSwap] Playback could not start.', error.name);
+          destroyKickPlayer();
+          return;
         }
-        if (syncVolUI) syncVolUI(volume, savedMuted);
-        updateUiBadge();
-        autoShowControls();
-        removeClickPrompt();
-      }).catch(() => {
+        if (!video.muted) {
+          video.muted = true;
+          return doPlay();
+        }
         showClickPrompt();
-      });
+      }
     };
 
+    if (!Hls.isSupported()) {
+      if (!validateHlsUrl(hlsUrl) || !video.canPlayType('application/vnd.apple.mpegurl')) {
+        destroyKickPlayer();
+        return;
+      }
+      addTrackedListener(video, 'error', destroyKickPlayer);
+      video.src = hlsUrl;
+      doPlay();
+      return;
+    }
+
+    hlsInstance = new Hls({ ...HLS_CONFIG, loader: GmLoader });
     hlsInstance.on(Hls.Events.MANIFEST_PARSED, () => {
+      if (video !== overlayVideo) return;
       hookQualityLock();
-      overlayVideo.muted = true;
       doPlay();
     });
 
-    hlsInstance.loadSource(hlsUrl);
-    hlsInstance.attachMedia(overlayVideo);
-
     hlsInstance.on(Hls.Events.ERROR, (_, data) => {
-      if (!data.fatal) return;
+      if (!hlsInstance || !data.fatal || video !== overlayVideo || retryTimer !== null) return;
 
       if (hlsRetryCount < 1) {
         // First fatal error: token may have expired — invalidate the Kick cache
@@ -1015,19 +978,21 @@
           data.response ? `HTTP ${data.response.code}` : ''
         );
         if (currentKickUser) cacheDelete(currentKickUser);
-        setTimeout(() => safeReInit(), RETRY_DELAY_MS);
+        retryTimer = setTimeout(safeReInit, RETRY_DELAY_MS);
       } else {
-        // Second fatal error: give up gracefully, show the user a toast.
+        // Second fatal error: restore Twitch without claiming the stream ended.
         console.warn(
           '[KickSwap] Fatal HLS error on retry — falling back to Twitch.',
           data.details,
           data.response ? `HTTP ${data.response.code}` : ''
         );
-        const playerContainer = getTwitchPlayerContainer();
+        if (currentKickUser) cacheDelete(currentKickUser);
         destroyKickPlayer();
-        showStreamEndedToast(playerContainer);
       }
     });
+    const instance = hlsInstance;
+    instance.loadSource(hlsUrl);
+    if (instance === hlsInstance) instance.attachMedia(video);
   }
 
   // ─── Control Bar ──────────────────────────────────────────────────────────
@@ -1201,12 +1166,7 @@
     bar.appendChild(spacer);
     bar.appendChild(right);
 
-    loadVolumeCached().then(({ volume, muted }) => {
-      volSlider.value = muted ? '0' : String(volume);
-      const pct = (muted ? 0 : volume) * 100;
-      volSlider.style.background = `linear-gradient(to right, #fff ${pct}%, rgba(255,255,255,0.3) ${pct}%)`;
-      setIcon(muteBtn, (muted || volume === 0) ? 'volumeMute' : volume < 0.5 ? 'volumeLow' : 'volumeHigh');
-    });
+    _syncVolUI(volumeCache.volume, volumeCache.muted);
 
     return { bar, syncVolUI: _syncVolUI };
 
@@ -1233,9 +1193,9 @@
    * Falls back to seeking to the end of the seekable range if not available.
    */
   function syncToLive() {
-    if (!overlayVideo || !hlsInstance) return;
-    const target = hlsInstance.liveSyncPosition ?? hlsInstance.config?.liveSyncDuration;
-    if (target != null) {
+    if (!overlayVideo) return;
+    const target = hlsInstance?.liveSyncPosition;
+    if (Number.isFinite(target)) {
       overlayVideo.currentTime = target;
     } else if (overlayVideo.seekable.length > 0) {
       const end = overlayVideo.seekable.end(overlayVideo.seekable.length - 1);
@@ -1246,11 +1206,8 @@
 
   // ─── Overlay ──────────────────────────────────────────────────────────────
   function mountOverlay(playerContainer, twitchVideo) {
-    // Hide Twitch's video visually; keep it in the DOM so React doesn't panic.
-    twitchVideo.style.visibility = 'hidden';
-    twitchVideo.muted  = true;
-    twitchVideo.pause();
-    knownTwitchVideo = twitchVideo;
+
+    hideTwitchVideo(twitchVideo);
 
     overlayContainer = document.createElement('div');
     overlayContainer.id = 'ks-overlay-container';
@@ -1268,7 +1225,7 @@
     // listeners inside that function reference the real element.
     overlayVideo = document.createElement('video');
     overlayVideo.id          = 'ks-overlay-video';
-    overlayVideo.playsinline = true;
+    overlayVideo.playsInline = true;
     Object.assign(overlayVideo.style, {
       position:  'absolute',
       top:       '0',
@@ -1357,6 +1314,7 @@
     theatreObserver = new MutationObserver(() => {
       if (!overlayContainer) return;
       requestAnimationFrame(() => {
+        if (!overlayContainer) return;
         overlayContainer.style.width  = '100%';
         overlayContainer.style.height = '100%';
       });
@@ -1372,10 +1330,8 @@
 
     if (currentVideo !== knownTwitchVideo) {
       console.info('[KickSwap] Twitch video element replaced (ad/remount) — re-hiding.');
-      currentVideo.style.visibility = 'hidden';
-      currentVideo.muted = true;
-      currentVideo.pause();
-      knownTwitchVideo = currentVideo;
+      restoreTwitchVideo();
+      hideTwitchVideo(currentVideo);
     }
   }
 
@@ -1504,6 +1460,8 @@
           pointer-events: none;
           transition: opacity 0.2s ease;
         }
+        :hover:not(#ks-overlay-container) > #ks-ui-panel,
+        #ks-ui-panel:focus-within,
         #ks-controls.ks-visible,
         #ks-ui-panel.ks-visible {
           opacity: 1 !important;
@@ -1708,29 +1666,33 @@
       }
     });
 
-    saveBtn.addEventListener('click', async () => {
-      const raw   = usernameInput.value;
-      const clean = sanitiseUsername(raw);
-      if (!clean || !currentChannel) return;
-
-      saveBtn.textContent = 'Saved ✓';
-      saveBtn.style.color = '#53fc18';
-      setTimeout(() => { saveBtn.textContent = 'Save'; saveBtn.style.color = ''; }, 1500);
-
-      await saveMapping(currentChannel, clean);
+    async function changeMapping(button, username) {
+      if (!currentChannel || saveBtn.disabled || clearBtn.disabled) return;
+      const panel = uiPanel;
+      const original = button.textContent;
+      saveBtn.disabled = clearBtn.disabled = true;
+      try {
+        if (username) await saveMapping(currentChannel, username);
+        else await removeMapping(currentChannel);
+      } catch {
+        button.textContent = 'Failed';
+        setTimeout(() => { button.textContent = original; }, 1500);
+        return;
+      } finally {
+        saveBtn.disabled = clearBtn.disabled = false;
+      }
+      if (panel !== uiPanel) return;
       editForm.style.display = 'none';
-      cacheDelete(clean);
-      destroyKickPlayer();
-      await initKickSwap();
-    });
+      if (username) cacheDelete(username);
+      hlsRetryCount = 0;
+      await safeReInit();
+    }
 
-    clearBtn.addEventListener('click', async () => {
-      if (!currentChannel) return;
-      await removeMapping(currentChannel);
-      editForm.style.display = 'none';
-      destroyKickPlayer();
-      await initKickSwap();
+    saveBtn.addEventListener('click', () => {
+      const clean = sanitiseUsername(usernameInput.value);
+      if (clean) changeMapping(saveBtn, clean);
     });
+    clearBtn.addEventListener('click', () => changeMapping(clearBtn, null));
 
     let debounceTimer;
     usernameInput.addEventListener('input', (e) => {
@@ -1759,7 +1721,24 @@
     }
   }
 
+  // Twitch can replace an entire player ancestor after hydration. Watch direct
+  // children along this path only, so chat and other subtrees stay out of scope.
+  function watchPanel(playerContainer) {
+    panelObserver?.disconnect();
+    panelObserver = new MutationObserver(() => {
+      if (!uiPanel || uiPanel.isConnected) return;
+      panelObserver.disconnect();
+      destroyKickPlayer();
+      waitForPlayer();
+    });
+    for (let node = playerContainer; node; node = node.parentElement) {
+      panelObserver.observe(node, { childList: true });
+    }
+  }
+
   function destroyUiPanel() {
+    panelObserver?.disconnect();
+    panelObserver = null;
     if (uiPanel && uiPanel.parentNode) uiPanel.parentNode.removeChild(uiPanel);
     uiPanel = null;
   }
@@ -1790,11 +1769,12 @@
 
   // ─── Periodic live-status check ───────────────────────────────────────────
   function startLiveCheck(kickUsername) {
+    const owner = generation;
     if (liveCheckTimer) { clearInterval(liveCheckTimer); liveCheckTimer = null; }
     liveCheckTimer = setInterval(async () => {
       if (!isKickActive || !kickUsername) return;
-      const url = await fetchKickHlsUrl(kickUsername);
-      if (!url && isKickActive) {
+      const url = await fetchKickHlsUrl(kickUsername, true);
+      if (owner === generation && url === null && isKickActive) {
         console.info('[KickSwap] Periodic check: Kick stream is no longer live — falling back to Twitch.');
         const playerContainer = getTwitchPlayerContainer();
         destroyKickPlayer();
@@ -1805,41 +1785,53 @@
 
   // ─── Core Init ────────────────────────────────────────────────────────────
   async function initKickSwap() {
-    if (initInProgress) return;
+    if (initInProgress || overlayContainer) return;
+    const owner = generation;
     initInProgress = true;
     try {
-      await _initKickSwap();
+      await _initKickSwap(owner);
+    } catch (error) {
+      if (owner === generation) destroyKickPlayer();
+      console.warn('[KickSwap] Could not start playback.', error?.name);
     } finally {
-      initInProgress = false;
+      if (owner === generation) initInProgress = false;
     }
   }
 
-  async function _initKickSwap() {
+  async function _initKickSwap(owner) {
     const channel = getTwitchChannel();
     if (!channel) return;
     currentChannel = channel;
-
-    if (disabledForSession) return;
 
     const playerContainer = getTwitchPlayerContainer();
     const twitchVideo     = getTwitchVideo();
     if (!playerContainer || !twitchVideo) return;
 
     if (!uiPanel) mountUiPanel(playerContainer);
+    else if (uiPanel.parentNode !== playerContainer) playerContainer.appendChild(uiPanel);
+    watchPanel(playerContainer);
+    if (disabledForSession) return;
+    document.getElementById('ks-offline-badge')?.remove();
 
     const mappings = await loadMappings();
-    if (getTwitchChannel() !== channel) return;
+    if (owner !== generation || getTwitchChannel() !== channel) return;
 
     const kickUsername = mappings[channel] || channel;
     currentKickUser = kickUsername;
 
     updateUiBadge('checking');
 
-    const hlsUrl = await fetchKickHlsUrl(kickUsername);
-    if (getTwitchChannel() !== channel) return;
+    const [hlsUrl] = await Promise.all([fetchKickHlsUrl(kickUsername), loadVolumeCached()]);
+    if (owner !== generation || getTwitchChannel() !== channel) return;
+    if (!playerContainer.isConnected || twitchVideo !== getTwitchVideo()) {
+      destroyKickPlayer();
+      waitForPlayer();
+      return;
+    }
 
     if (!hlsUrl) {
       updateUiBadge();
+      if (hlsUrl === undefined) return;
       const isMapped = !!mappings[channel];
       console.info(
         `[KickSwap] No live Kick stream for "${kickUsername}"${isMapped ? '' : ' (auto-match — set a mapping if the usernames differ)'}. Using Twitch.`
@@ -1849,37 +1841,24 @@
     }
 
     mountOverlay(playerContainer, twitchVideo);
-    startHlsPlayback(hlsUrl);
     startWatchdog(playerContainer);
     startLiveCheck(kickUsername);
+    startHlsPlayback(hlsUrl);
   }
 
   // ─── Navigation & Lifecycle ───────────────────────────────────────────────
 
-  let reInitGuard      = false;
-  let reInitGuardTimer = null;
-
-  async function safeReInit() {
-    if (reInitGuard) return;
-    reInitGuard      = true;
-    reInitGuardTimer = setTimeout(() => { reInitGuard = false; }, 15000);
-    try {
-      try { destroyKickPlayer(); } catch (e) {
-        console.warn('[KickSwap] destroyKickPlayer threw during safeReInit — continuing.', e);
-      }
-      await initKickSwap();
-    } finally {
-      reInitGuard = false;
-      clearTimeout(reInitGuardTimer);
-    }
+  function safeReInit() {
+    destroyKickPlayer();
+    return initKickSwap();
   }
 
   // ─── Watchdog ─────────────────────────────────────────────────────────────
   function startWatchdog(playerContainer) {
     if (watchdogObserver) { watchdogObserver.disconnect(); watchdogObserver = null; }
 
-    watchdogObserver = new MutationObserver((mutations) => {
-      if (!document.getElementById('ks-overlay-container') && isKickActive) {
+    watchdogObserver = new MutationObserver(() => {
+      if (overlayContainer && !overlayContainer.isConnected) {
         console.info('[KickSwap] Overlay removed (likely ad or player remount) — re-initialising.');
         watchdogObserver.disconnect();
         watchdogObserver = null;
@@ -1887,23 +1866,20 @@
         return;
       }
 
-      if (isKickActive) {
-        for (const m of mutations) {
-          if (m.addedNodes.length > 0) { handlePossibleAdSwap(playerContainer); break; }
-        }
+      // Ignore control and badge updates while the original video is still mounted.
+      if (overlayContainer && !playerContainer.contains(knownTwitchVideo)) {
+        handlePossibleAdSwap(playerContainer);
       }
     });
 
-    // subtree: false — both the overlay container and the Twitch <video> are
-    // direct children of playerContainer.
-    watchdogObserver.observe(playerContainer, { childList: true, subtree: false });
+    watchdogObserver.observe(playerContainer, { childList: true, subtree: true });
   }
 
   function onNavigate() {
     const newChannel = getTwitchChannel();
     if (newChannel === currentChannel) return;
-    if (watchdogObserver) { watchdogObserver.disconnect(); watchdogObserver = null; }
-    if (theatreObserver)  { theatreObserver.disconnect();  theatreObserver  = null; }
+    playerObserver?.disconnect();
+    playerObserver = null;
     destroyKickPlayer();
     destroyUiPanel();
     currentKickUser    = null;
@@ -1919,50 +1895,30 @@
     // if Twitch renders different wrapper structures (e.g. /popout/ vs normal).
     _theatreWatchTarget   = null;
 
-    waitForPlayer();
+    currentChannel = newChannel;
+    if (newChannel) waitForPlayer();
   }
 
-  // ── [P1] waitForPlayer — replaced broad subtree observer ──────────────────
-  // The original implementation observed `#root` (or `document.body`) with
-  // `{ childList: true, subtree: true }` — the broadest possible scope. On
-  // Twitch's React-heavy DOM this fires on every chat message, viewer count
-  // update, and metadata reconciliation, running getTwitchVideo() (a triple
-  // querySelector chain) on every callback during the 1–3 s window between
-  // navigation and player mount.
-  //
-  // Replacement strategy (two-stage):
-  //
-  // 1. requestIdleCallback polling (primary path).
-  //    Schedules up to MAX_ATTEMPTS checks during browser idle time (timeout:
-  //    200 ms ensures it doesn't wait forever). Idle callbacks run between
-  //    tasks, so they do not compete with Twitch's React reconciliation on
-  //    the main thread. For a typical Twitch page load (player appears within
-  //    ~1 s), 5–10 idle checks suffice; the MutationObserver fallback is never
-  //    reached in normal conditions.
-  //
-  // 2. Narrowed MutationObserver fallback (slow-load / edge case).
-  //    Engaged only after ~5 s (25 × 200 ms) of unsuccessful idle polling.
-  //    Observes `main` (Twitch's primary content region, a direct ancestor of
-  //    the player) rather than `#root`. Falls back through progressively wider
-  //    roots but never starts with the broadest one.
-  //
-  // requestIdleCallback is available in all Chromium and Firefox versions that
-  // support Tampermonkey/Violentmonkey (Chrome 47+, Firefox 55+).
+  // Poll briefly, then observe the narrowest available container on slow loads.
   function waitForPlayer() {
-    if (getTwitchVideo()) { initKickSwap(); return; }
-
+    const owner = generation;
+    const schedule = window.requestIdleCallback
+      ? fn => window.requestIdleCallback(fn, { timeout: 200 })
+      : fn => setTimeout(fn, 200);
     if (playerObserver) { playerObserver.disconnect(); playerObserver = null; }
+    if (getTwitchVideo()) { initKickSwap(); return; }
 
     let attempts = 0;
     const MAX_ATTEMPTS = 25; // ~5 s at 200 ms timeout per attempt
 
     const poll = () => {
+      if (owner !== generation) return;
       if (getTwitchVideo()) {
         initKickSwap();
         return;
       }
       if (++attempts < MAX_ATTEMPTS) {
-        requestIdleCallback(poll, { timeout: 200 });
+        schedule(poll);
       } else {
         // Idle polling exhausted — fall back to a narrowed MutationObserver.
         // `main` is Twitch's primary content container and a reliable ancestor
@@ -1985,7 +1941,7 @@
       }
     };
 
-    requestIdleCallback(poll, { timeout: 200 });
+    schedule(poll);
   }
 
   // Module-level sentinels for the history wrapping guards.
@@ -2020,7 +1976,7 @@
 
     // ── Mini player expand detection (P3 — unchanged, with rationale) ─────
     // This capture-phase click listener performs cheap boolean guard checks
-    // (isKickActive, disabledForSession, initInProgress, reInitGuard,
+    // (isKickActive, disabledForSession, initInProgress,
     // hlsRetryCount) followed by a Date.now() comparison on every click.
     // The cost is sub-microsecond in the common case (isKickActive = true
     // returns immediately). The setTimeout(0) is only scheduled when all
@@ -2034,10 +1990,9 @@
     // the handler only executes when genuinely needed.
     let lastMiniPlayerCheck = 0;
     document.addEventListener('click', () => {
-      if (isKickActive) return;
+      if (overlayContainer) return;
       if (disabledForSession) return;
       if (initInProgress) return;
-      if (reInitGuard) return;
       if (hlsRetryCount > 0) return;
       if (Date.now() - lastMiniPlayerCheck < MINI_PLAYER_COOLDOWN) return;
       setTimeout(() => {
@@ -2071,7 +2026,7 @@
 
       const overlayPresent = !!document.getElementById('ks-overlay-container');
 
-      if (isKickActive && !overlayPresent) {
+      if (overlayContainer && !overlayPresent) {
         console.info('[KickSwap] Tab became visible — overlay missing, re-initialising.');
         safeReInit();
         return;

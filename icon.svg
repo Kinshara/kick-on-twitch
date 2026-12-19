@@ -1,0 +1,6 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="128" height="128" viewBox="0 0 64 64">
+  <title>Kick on Twitch — Stack</title>
+  <path fill="#9326FF" d="M54 14h2a6 6 0 0 1 6 6v24a6 6 0 0 1-6 6h-1l-10 9v-9H16a6 6 0 0 1-6-6v-1h35a9 9 0 0 0 9-9Z"/>
+  <rect x="2" y="4" width="49" height="36" rx="6" fill="#94FA19"/>
+  <path fill="#100C18" d="M21 13.5q0-2.3 2-1.1l13 8.2q2.2 1.4 0 2.8l-13 8.2q-2 1.2-2-1.1Z"/>
+</svg>
