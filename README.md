@@ -1,13 +1,15 @@
 # <img src="icon.svg" width="32" alt=""> Kick on Twitch
 
-A userscript that replaces the Twitch video player with a live Kick stream, keeping Twitch chat, emotes, and the rest of the UI fully intact. Ideal for multistream setups where a streamer is live on both platforms at once.
+Swap Twitch’s video feed for Kick while keeping Twitch chat, emotes and channel points. Enjoy fewer ad interruptions where available, choose your video quality and switch between platforms seamlessly.
+
+This userscript works best when a streamer is live on both platforms. Ad frequency depends on the Kick feed. The script doesn't block ads.
 
 ## Features
 
 - Watch the Kick feed while staying in Twitch chat with everyone else
 - Automatically tries to match the Twitch channel name to the same username on Kick
 - Set a custom Kick username per channel when names differ, saved permanently
-- Keeps Twitch playing and briefly shows a badge if Kick reports the channel is offline
+- Keeps Twitch playing quietly when automatic checks find Kick offline
 - Detects when a Kick stream ends and switches back to Twitch automatically
 - Re-initialises correctly after expanding Twitch's mini player
 - Persists your volume and mute state across sessions
@@ -37,13 +39,14 @@ Navigate to any channel on Twitch. The script checks Kick automatically:
 
 - If the streamer is live on Kick under the same username, playback starts automatically using your saved volume and mute settings. If the browser blocks audio, the video starts muted without changing your saved preference. A play prompt appears only when the browser also blocks muted autoplay.
 - If the Kick username differs from Twitch, hover over the player and click the **✎** button to set it
-- The top-left badge shows **TWITCH** in purple or **KICK** in green. A grey **CHECKING KICK…** means the script is checking availability or waiting for playback.
+- The top-left badge shows **TWITCH** in purple or **KICK** in green. **CHECKING KICK…** means the player is checking availability or loading the stream. **PLAY KICK** means your browser needs a click to start playback. After a second of retrying, the badge turns amber and reads **RECONNECTING…**. The video stays visible.
+- If you choose **Use Kick** or save a channel match and Kick reports it offline, a notice appears for three seconds. Automatic offline checks stay quiet. A stream ending or a playback failure also triggers a brief notice explaining the switch to Twitch. Click a notice to dismiss it early.
 - If Twitch is already playing, choose **Stay on Twitch** to prevent automatic switching on this channel until you choose **Use Kick** or change channels.
 - Click **Use Twitch** to restore the previous Twitch playback and mute state. Hover again and click **Use Kick** to switch back. Changing channels clears this override.
 
 ### Choosing video quality
 
-Hover over the Kick player and open the quality selector beside fullscreen.
+Open the gear beside fullscreen. The control shows the current resolution, and a green checkmark shows your selection in the menu. Use the arrow keys to move between options, Enter or Space to choose, and Escape to close.
 
 - **Best Available** (default) selects the highest resolution, then the highest frame rate at that resolution.
 - **Auto** lets hls.js adapt to your connection. Try this if playback keeps buffering.
@@ -55,10 +58,10 @@ Your choice applies across channels and page reloads. If you choose 720p60 and a
 
 1. Go to the Twitch channel
 2. Hover over the player so the badge and controls appear
-3. Click **✎** and type the Kick username
-4. Click **Save** and the stream reloads immediately with the new mapping
+3. Click the pencil to open **Channel match** and check the Twitch channel shown
+4. Enter the Kick username and click **Save** or press Enter. The player checks the new match immediately unless you chose to stay on Twitch.
 
-To remove a mapping and go back to auto-matching, open the same form and click **Auto**.
+Press Escape to cancel. Choose **Reset to Auto** to use the Twitch username again. The editor keeps your input and shows a message if the username is invalid or the save fails.
 
 ## How it works
 
@@ -109,6 +112,8 @@ The tests simulate the DOM, hls.js, storage and network callbacks. Before releas
 3. Navigate quickly between channels during startup. Check that the last channel wins.
 4. Check fullscreen, theatre mode, player replacement during ads and recovery after a background tab becomes visible.
 5. Choose a lower quality, check the actual video resolution, reload and visit a channel missing that quality. Return to the original channel and confirm the selection survived. Repeat with Auto and Best Available.
+6. Visit an offline channel, then choose **Stay on Twitch** and **Use Kick**. Only the explicit request should show an offline notice. Save an offline match and check that the notice waits for the editor to close.
+7. Interrupt playback and verify that only the badge changes during a retry. Check that navigating away clears pending notices and that a failed retry produces one dismissible notice.
 
 ## License
 

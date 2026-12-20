@@ -29,6 +29,11 @@ class Element extends EventTarget {
     child.parentNode = this;
     return child;
   }
+  prepend(child) {
+    child.remove();
+    this.children.unshift(child);
+    child.parentNode = this;
+  }
   removeChild(child) {
     this.children.splice(this.children.indexOf(child), 1);
     child.parentNode = null;
@@ -42,18 +47,50 @@ class Element extends EventTarget {
     }
   }
   click() { this.dispatchEvent(new Event('click')); }
-  pause() { this.paused = true; }
+  pause() { this.paused = true; this.dispatchEvent(new Event('pause')); }
   async play() {
     if (this.allowPlayback && !this.allowPlayback(this.muted)) {
       throw new DOMException('Autoplay blocked', 'NotAllowedError');
     }
     this.paused = false;
+    this.dispatchEvent(new Event('play'));
     this.dispatchEvent(new Event('playing'));
   }
-  setAttribute() {}
-  removeAttribute() {}
+  attributes = new Map();
+  setAttribute(name, value) { this.attributes.set(name, String(value)); }
+  getAttribute(name) { return this.attributes.get(name) ?? null; }
+  removeAttribute(name) { this.attributes.delete(name); }
+  contains(el) { return !!el && (el === this || this.contains(el.parentNode)); }
+  closest(selector) {
+    const tags = selector.toUpperCase().split(/,\s*/);
+    return tags.includes(this.tagName) ? this : this.parentNode?.closest(selector);
+  }
+  focus() { this.ownerDocument.activeElement = this; }
+  select() {}
   load() {}
   canPlayType() { return 'maybe'; }
+}
+
+// Node's EventTarget has no DOM tree. Dispatch to the listener's host while
+// preserving the original target for document capture and delegated handlers.
+function keydown(host, target, key, modifiers = {}) {
+  const event = new Event('keydown', { cancelable: true });
+  Object.defineProperty(event, 'target', { value: target });
+  const code = key === ' ' ? 'Space' : key.length === 1 ? 'Key' + key.toUpperCase() : key;
+  const { defaultPrevented, ...flags } = modifiers;
+  Object.assign(event, { key, code, ...flags });
+  if (defaultPrevented) event.preventDefault();
+  host.dispatchEvent(event);
+  return event.defaultPrevented;
+}
+
+// Run a single scheduled callback as a browser would, removing it before invocation.
+function fireTimer(timers, delay) {
+  const matches = [...timers].filter(([, ms]) => ms === delay);
+  assert.equal(matches.length, 1, 'expected one timer for ' + delay + ' ms');
+  const [[callback]] = matches;
+  timers.delete(callback);
+  return callback();
 }
 
 async function browser(storage = {}, allowPlayback, resource = {}) {
@@ -68,7 +105,8 @@ async function browser(storage = {}, allowPlayback, resource = {}) {
     head: document.appendChild(new Element()),
     createElement: tag => {
       const element = new Element();
-      element.tagName = tag;
+      element.tagName = tag.toUpperCase();
+      element.ownerDocument = document;
       if (tag === 'video') element.allowPlayback = allowPlayback;
       return element;
     },
@@ -119,7 +157,7 @@ async function browser(storage = {}, allowPlayback, resource = {}) {
   let injections = 0;
   const append = document.head.appendChild.bind(document.head);
   document.head.appendChild = node => {
-    if (node.tagName === 'script') injections++;
+    if (node.tagName === 'SCRIPT') injections++;
     return append(node);
   };
   const warnings = [];
@@ -155,7 +193,7 @@ async function browser(storage = {}, allowPlayback, resource = {}) {
     history.pushState();
     await tick();
   }
-  return { get, requests, reply, go, video, Hls, timers, storage, replacePlayer, warnings, injections };
+  return { get, requests, reply, go, video, Hls, timers, storage, replacePlayer, warnings, injections, document };
 }
 
 test('hls.js must match the integrity pin before either transport can inject it', async () => {
@@ -178,17 +216,25 @@ function level(height, frameRate = 30) {
   return { height, frameRate, attrs: { 'FRAME-RATE': String(frameRate) } };
 }
 
+function selectedQuality(get) {
+  const selected = get('quality-options').children.filter(el => el.getAttribute('aria-pressed') === 'true');
+  assert.equal(selected.length, 1);
+  return selected[0].value;
+}
+
 async function stream(variants, storage = {}) {
   const page = await browser(storage);
   page.Hls.variants = variants;
   await page.reply(live);
-  const menu = page.get('quality');
+  const trigger = page.get('quality');
+  const options = page.get('quality-options');
   const choose = value => {
-    assert.ok(menu.children.some(option => option.value === value), 'missing option ' + value);
-    menu.value = value;
-    menu.dispatchEvent(new Event('change'));
+    trigger.click();
+    const option = options.children.find(el => el.value === value);
+    assert.ok(option, 'missing option ' + value);
+    option.click();
   };
-  return { ...page, menu, choose, hls: page.Hls.instance };
+  return { ...page, trigger, options, choose, hls: page.Hls.instance };
 }
 
 test('Best Available picks the highest resolution and frame rate, ignoring audio-only levels', async () => {
@@ -198,29 +244,28 @@ test('Best Available picks the highest resolution and frame rate, ignoring audio
     { ...level(1440, 60), bitrate: 6_000_000 },
   ];
   for (const storage of [{}, { ksQuality: 'invalid' }]) {
-    const { menu, hls } = await stream(variants, storage);
-    assert.equal(menu.value, 'best');
+    const { get, options, hls } = await stream(variants, storage);
+    assert.equal(selectedQuality(get), 'best');
     assert.equal(hls.nextLevel, 3);
-    assert.deepEqual(menu.children.map(o => o.value), ['best', 'auto', '1440p60', '1440p30', '1080p60']);
+    assert.deepEqual(options.children.map(o => o.value), ['best', 'auto', '1440p60', '1440p30', '1080p60']);
   }
 });
 
 test('Auto tracks the playing resolution, survives reload, and can return to Best', async () => {
   const variants = [level(480), level(720, 60)];
-  const { menu, choose, hls, storage, get } = await stream(variants);
+  const { choose, hls, storage, get } = await stream(variants);
   const video = get('overlay-video');
   choose('auto');
   assert.equal(hls.nextLevel, -1);
   for (const index of [0, 1]) {
     hls.currentLevel = index;
     hls.switched('switched', { level: index });
-    const auto = menu.children.find(option => option.value === 'auto');
-    assert.match(auto.textContent, new RegExp(variants[index].height + 'p'));
-    assert.equal(menu.value, 'auto');
+    assert.match(get('quality-label').textContent, new RegExp('Auto.*' + variants[index].height + 'p'));
+    assert.equal(selectedQuality(get), 'auto');
   }
   assert.equal(get('overlay-video'), video);
   const reload = await stream(variants, storage);
-  assert.equal(reload.menu.value, 'auto');
+  assert.equal(selectedQuality(reload.get), 'auto');
   assert.equal(reload.hls.nextLevel, -1);
   reload.choose('best');
   assert.equal(reload.hls.nextLevel, 1);
@@ -236,23 +281,63 @@ test('manual quality follows resolution and FPS across channels without saving a
   assert.ok(!get('quality'));
   Hls.variants = [level(360), level(480), level(1080)];
   await reply(live);
-  assert.equal(get('quality').value, '480p30');
+  assert.equal(selectedQuality(get), '480p30');
   choose('auto'); // Detached controls must not overwrite the active preference.
   assert.equal(storage.ksQuality, '720p60');
   const next = Hls.instance;
   next.levels = [level(480), level(720), level(1080)];
   next.updated('updated', { levels: next.levels });
-  assert.equal(get('quality').value, '720p30');
+  assert.equal(selectedQuality(get), '720p30');
   next.levels = [level(480), level(720), level(720, 60), level(1080)];
   next.updated('updated', { levels: next.levels });
   assert.equal(next.nextLevel, 2);
-  assert.equal(get('quality').value, '720p60');
+  assert.equal(selectedQuality(get), '720p60');
 });
 
 test('a single video quality offers no selector', async () => {
-  const { menu, get } = await stream([level(0, 0), level(720)]);
-  assert.ok(!menu || menu.hidden);
+  const { trigger, get } = await stream([level(0, 0), level(720)]);
+  assert.ok(!trigger || trigger.hidden);
   assert.equal(get('badge-label').textContent, 'KICK');
+});
+
+test('quality menu arrows move focus, Escape cancels, selection closes and saves', async () => {
+  const { get, trigger, options, choose, document, storage } = await stream([level(360), level(720)]);
+  const menu = get('quality-menu');
+  assert.equal(menu.hidden, true);
+  trigger.click();
+  assert.equal(trigger.getAttribute('aria-expanded'), 'true');
+  assert.equal(menu.hidden, false);
+  const [best, auto] = options.children;
+  assert.equal(document.activeElement, best);
+  keydown(best, best, 'ArrowDown');
+  assert.equal(document.activeElement, auto);
+  keydown(auto, auto, 'Escape');
+  assert.equal(menu.hidden, true);
+  assert.equal(document.activeElement, trigger);
+  assert.equal(storage.ksQuality, undefined);
+  choose('360p30');
+  assert.equal(storage.ksQuality, '360p30');
+  assert.equal(trigger.getAttribute('aria-expanded'), 'false');
+  assert.equal(menu.hidden, true);
+});
+
+test('player shortcuts respect interactive controls, modifiers, repeat and prior handling', async () => {
+  const { get, document } = await stream([level(360), level(720)]);
+  const video = get('overlay-video');
+  for (const target of [get('mute-btn'), get('quality'), get('username-input'), get('vol-slider')]) {
+    assert.equal(keydown(document, target, ' '), false);
+  }
+  assert.equal(video.paused, false);
+  for (const modifiers of [{ ctrlKey: true }, { altKey: true }, { repeat: true }, { defaultPrevented: true }]) {
+    keydown(document, video, 'm', modifiers);
+    assert.equal(video.muted, false);
+  }
+  assert.equal(keydown(document, video, 'm'), true);
+  assert.equal(video.muted, true);
+  assert.equal(get('mute-btn').getAttribute('aria-label'), 'Unmute');
+  assert.equal(keydown(document, video, ' '), true);
+  assert.equal(video.paused, true);
+  assert.equal(get('play-btn').getAttribute('aria-label'), 'Play');
 });
 
 test('starts with saved audio when permitted, without a second click', async () => {
@@ -278,6 +363,9 @@ test('when all autoplay is blocked, a click retries with the saved sound prefere
   let allowed = false;
   const { get, reply } = await browser({}, () => allowed);
   await reply(live);
+  assert.equal(get('click-prompt').tagName, 'BUTTON');
+  assert.equal(get('click-prompt').getAttribute('aria-label'), 'Play Kick');
+  assert.equal(get('badge-label').textContent, 'PLAY KICK');
   allowed = true;
   get('click-prompt').click();
   await tick();
@@ -319,6 +407,28 @@ test('source badge and action distinguish checking, offline, and manual switchin
   check('TWITCH', 'Use Kick');
 });
 
+test('hover keeps controls available after the fade timer and source switches', async () => {
+  const { get, reply, timers, video } = await browser();
+  await reply(live);
+  const player = video.parentNode;
+  const panel = get('ui-panel');
+  const overlay = get('overlay-container');
+  player.dispatchEvent(new Event('mouseenter'));
+  overlay.dispatchEvent(new Event('mouseenter'));
+  const fade = [...timers].find(([, ms]) => ms === 2500)[0];
+  fade();
+  assert.ok(!panel.classList.contains('ks-visible'));
+  assert.ok(panel.classList.contains('ks-hover'));
+  assert.ok(get('controls').classList.contains('ks-hover'));
+  get('twitch-btn').click();
+  assert.equal(panel.parentNode, player);
+  assert.ok(panel.classList.contains('ks-hover'));
+  player.dispatchEvent(new Event('mouseleave'));
+  assert.ok(!panel.classList.contains('ks-hover'));
+  player.dispatchEvent(new Event('mouseenter'));
+  assert.ok(panel.classList.contains('ks-hover'));
+});
+
 test('switching to Twitch preserves the panel, paused state and mute', async () => {
   const { reply, get, video } = await browser();
   await reply(live);
@@ -339,8 +449,36 @@ test('navigation starts a new lookup immediately and ignores late results', asyn
   await reply(live);
   assert.ok(!get('overlay-video'));
   await reply({ livestream: null });
-  assert.ok(get('offline-badge'));
+  assert.ok(!get('offline-badge'));
+  assert.equal(get('badge-label').textContent, 'TWITCH');
   assert.ok(get('edit-btn'));
+});
+
+test('automatic checks are quiet, manual checks distinguish offline from unavailable', async () => {
+  const { get, reply, timers, go } = await browser();
+  await reply({ is_live: false });
+  assert.ok(!get('offline-badge'));
+  assert.ok(!get('playback-error'));
+  async function tryKick() {
+    get('twitch-btn').click(); // Stay on Twitch
+    get('twitch-btn').click(); // Use Kick
+    await tick();
+  }
+  await tryKick();
+  await reply({ is_live: false });
+  assert.ok(get('offline-badge'));
+  fireTimer(timers, 3000);
+  assert.ok(!get('offline-badge'));
+  await tryKick();
+  await reply({}, 500);
+  assert.ok(!get('offline-badge'));
+  assert.ok(get('playback-error'));
+  assert.ok([...timers.values()].includes(4000));
+  await go('two');
+  assert.ok(!get('playback-error'));
+  assert.ok(![...timers.values()].includes(4000));
+  await reply({}, 500);
+  assert.ok(!get('playback-error'));
 });
 
 test('non-channel routes with a mini-player never trigger Kick lookups', async () => {
@@ -409,35 +547,95 @@ test('old channel poll cannot end a new stream', async () => {
   assert.ok(get('overlay-video'));
 });
 
-test('media end immediately checks status without overlapping a live poll', async () => {
-  const { get, requests, Hls, reply } = await browser();
+test('media end checks once and shows a temporary notice only after confirmation', async () => {
+  const { get, requests, Hls, reply, timers } = await browser();
   await reply(live);
   get('overlay-video').dispatchEvent(new Event('ended'));
   assert.equal(requests.length, 1);
   await Hls.poll();
   assert.equal(requests.length, 1);
+  assert.ok(!get('ended-toast'));
   await reply({ is_live: false });
   assert.ok(!get('overlay-video'));
   assert.ok(get('ended-toast'));
+  assert.ok(!get('offline-badge'));
+  fireTimer(timers, 3000);
+  assert.ok(!get('ended-toast'));
+});
+
+function retryTimer(timers) {
+  // The initial control fade shares the retry delay.
+  return [...timers].find(([fn, delay]) => delay === 2500 && fn.name === 'retryKickPlayback')?.[0];
+}
+
+test('retry distinguishes a confirmed end from a status failure and never stacks notices', async () => {
+  for (const [status, expected, delay] of [[200, 'ended-toast', 3000], [500, 'playback-error', 4000]]) {
+    const { Hls, reply, timers, get } = await browser();
+    await reply(live);
+    Hls.instance.error(null, { fatal: true });
+    Hls.instance.error(null, { fatal: true });
+    fireTimer(timers, 1000);
+    const retry = retryTimer(timers)();
+    await tick();
+    await reply({ is_live: false }, status);
+    await retry;
+    assert.equal(get('badge-label').textContent, 'TWITCH');
+    const notices = ['offline-badge', 'ended-toast', 'playback-error', 'panel-notice'];
+    assert.deepEqual(notices.filter(get), [expected]);
+    fireTimer(timers, delay);
+    assert.ok(!get(expected));
+  }
+});
+
+test('navigation cancels delayed recovery and ignores late retry results', async () => {
+  for (const retryStarted of [false, true]) {
+    const { Hls, reply, timers, get, go } = await browser();
+    await reply(live);
+    Hls.instance.error(null, { fatal: true });
+    if (retryStarted) {
+      fireTimer(timers, 1000);
+      retryTimer(timers)();
+      await tick();
+    }
+    await go('two');
+    assert.ok(![...timers.values()].includes(1000));
+    assert.ok(!retryTimer(timers));
+    if (retryStarted) await reply({ is_live: false });
+    await reply(live);
+    assert.equal(get('badge-label').textContent, 'KICK');
+    assert.ok(!get('ended-toast') && !get('playback-error') && !get('offline-badge'));
+  }
 });
 
 test('a brief restart cannot cause unlimited retries, but later failures get a new retry', async () => {
   for (const stable of [false, true]) {
     const { Hls, reply, timers, get } = await browser();
-    const timer = delay => [...timers].find(([fn, ms]) =>
-      ms === delay && (delay !== 2500 || fn.name === 'safeReInit'))?.[0];
     await reply(live);
     Hls.instance.error(null, { fatal: true });
-    const retry = timer(2500)();
+    assert.equal(get('badge-label').textContent, 'KICK');
+    assert.ok(!get('reconnecting'));
+    fireTimer(timers, 1000);
+    assert.equal(get('badge-label').textContent, 'RECONNECTING…');
+    assert.ok(!get('reconnecting'));
+    const retry = retryTimer(timers)();
     await tick();
+    assert.equal(get('badge-label').textContent, 'RECONNECTING…');
     await reply(live);
     await retry;
     assert.ok(get('overlay-video'));
-    if (stable) timer(30000)();
+    assert.equal(get('badge-label').textContent, 'KICK');
+    assert.ok(!get('playback-error'));
+    assert.ok(!get('reconnecting'));
+    if (stable) fireTimer(timers, 30000);
     Hls.instance.error(null, { fatal: true });
-    assert.equal(!!timer(2500), stable);
+    assert.equal(!!retryTimer(timers), stable);
     assert.equal(!!get('overlay-video'), stable);
-    if (!stable) assert.ok(!timer(30000));
+    if (!stable) {
+      assert.ok(![...timers.values()].includes(30000));
+      assert.ok(get('playback-error'));
+      fireTimer(timers, 4000);
+      assert.ok(!get('playback-error'));
+    }
   }
 });
 
@@ -469,6 +667,9 @@ test('mute supersedes pending slider write and teardown cancels retry', async ()
   assert.ok([...timers.values()].includes(2500));
   get('twitch-btn').click();
   assert.ok(![...timers.values()].includes(2500));
+  assert.ok(![...timers.values()].includes(1000));
+  assert.equal(get('badge-label').textContent, 'TWITCH');
+  assert.ok(!get('playback-error'));
 });
 
 test('loader uses requested binary type, rejects HTTP redirects and ignores aborted loads', async () => {
@@ -491,18 +692,67 @@ test('loader uses requested binary type, rejects HTTP redirects and ignores abor
 });
 
 test('saving an offline mapping loads the new user and Auto restores the channel', async () => {
-  const { get, reply, requests, storage } = await browser();
+  const { get, reply, requests, storage, timers } = await browser();
   await reply({ is_live: false });
+  get('edit-btn').click();
+  await tick();
   get('username-input').value = ' Alternate ';
   get('save-btn').click();
   await tick();
   assert.deepEqual(JSON.parse(storage.channelMappings), { one: 'alternate' });
   assert.match(requests[0].url, /channels\/alternate$/);
   await reply(live);
+  fireTimer(timers, 800);
+  get('edit-btn').click();
+  await tick();
   get('clear-btn').click();
   await tick();
   assert.equal(storage.channelMappings, '{}');
   assert.match(requests[0].url, /channels\/one$/);
+  assert.equal(get('clear-btn').textContent, '✓ Reset');
+  assert.ok(!get('panel-notice'));
+  await reply({ is_live: false });
+  fireTimer(timers, 800);
+  assert.equal(get('edit-form').hidden, true);
+  assert.equal(get('clear-btn').textContent, 'Reset to Auto');
+  assert.ok(!get('offline-badge'));
+});
+
+test('editor validates input, Escape cancels and Enter saves', async () => {
+  const { get, document, reply, storage, timers } = await browser();
+  await reply({ is_live: false });
+  const edit = get('edit-btn'), input = get('username-input'), form = get('edit-form');
+  edit.click();
+  await tick();
+  assert.equal(form.hidden, false);
+  assert.equal(document.activeElement, input);
+  input.value = 'invalid name';
+  get('save-btn').click();
+  await tick();
+  assert.equal(input.getAttribute('aria-invalid'), 'true');
+  assert.equal(get('edit-error').hidden, false);
+  keydown(form, input, 'Escape');
+  assert.equal(form.hidden, true);
+  assert.equal(document.activeElement, edit);
+  assert.equal(storage.channelMappings, undefined);
+  edit.click();
+  await tick();
+  input.value = 'other';
+  keydown(input, input, 'Enter');
+  await tick();
+  assert.deepEqual(JSON.parse(storage.channelMappings), { one: 'other' });
+  assert.equal(form.hidden, false);
+  assert.equal(get('save-btn').textContent, '✓ Saved');
+  assert.ok(!get('panel-notice'));
+  await reply({ is_live: false });
+  assert.ok(!get('offline-badge'));
+  fireTimer(timers, 800);
+  assert.equal(form.hidden, true);
+  assert.equal(get('save-btn').textContent, 'Save');
+  assert.ok(get('offline-badge'));
+  assert.ok(!get('panel-notice'));
+  fireTimer(timers, 3000);
+  assert.ok(!get('offline-badge'));
 });
 
 test('edits from a second tab preserve other mappings and refuse unreadable storage', async () => {
@@ -514,16 +764,22 @@ test('edits from a second tab preserve other mappings and refuse unreadable stor
   await second.go('two');
   await second.reply({ is_live: false });
   for (const [page, name] of [[first, 'alpha'], [second, 'beta']]) {
+    page.get('edit-btn').click();
+    await tick();
     page.get('username-input').value = name;
     page.get('save-btn').click();
     await tick();
+    fireTimer(page.timers, 800);
   }
   assert.deepEqual(JSON.parse(storage.channelMappings), { one: 'alpha', two: 'beta' });
   storage.channelMappings = 'bad JSON';
+  first.get('edit-btn').click();
+  await tick();
   first.get('clear-btn').click();
   await tick();
   assert.equal(storage.channelMappings, 'bad JSON');
-  assert.equal(first.get('clear-btn').textContent, 'Failed');
+  assert.equal(first.get('edit-error').hidden, false);
+  assert.match(first.get('edit-error').textContent, /could not|failed/i);
 });
 
 test('CDN error logs omit path and query tokens, and reject nonstandard ports', async () => {

@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         Kick on Twitch
 // @namespace    https://github.com/Kinshara/kick-on-twitch
-// @version      3.10.2
-// @description  Watch Kick streams inside Twitch - chat, emotes and UI stay intact. Choose video quality and keep your settings across streams. Switches back automatically when a stream ends. Requires Tampermonkey or Violentmonkey.
+// @version      3.11.0
+// @description  Swap Twitch’s video feed for Kick while keeping Twitch chat, emotes and channel points. Enjoy fewer ad interruptions where available, choose your video quality and switch between platforms seamlessly.
 // @author       Kinshara
 // @license      MIT
 // @homepageURL  https://github.com/Kinshara/kick-on-twitch
@@ -156,11 +156,15 @@
   const sessionCache = Object.create(null);
   const sessionCacheOrder = []; // FIFO eviction
   let uiPanel           = null;
+  let cleanupPanel = null;
+  let stopPanelHover = null;
+  let removePanelNotice = null;
   let panelObserver     = null;
   let isKickActive        = false;
   let disabledForSession  = false; // true when user has clicked "Use Twitch" toggle; clears on channel nav
   let generation = 0;
   let retryTimer = null;
+  let retryBadgeTimer = null;
   let twitchState = null;
   let liveCheckTimer      = null;  // setInterval handle for periodic live-status polling
   let lastVisibilityRecheck = 0;   // Date.now() of last visibility-triggered API recheck
@@ -252,14 +256,19 @@
   // so that future maintainers cannot accidentally introduce dynamic content
   // into this pattern without noticing the API change.
   const iconPaths = {
-    play:           'M8 5v14l11-7z',
-    pause:          'M6 19h4V5H6v14zm8-14v14h4V5h-4z',
-    volumeMute:     'M16.5 12c0-1.77-1.02-3.29-2.5-4.03v2.21l2.45 2.45c.03-.2.05-.41.05-.63zm2.5 0c0 .94-.2 1.82-.54 2.64l1.51 1.51C20.63 15.03 21 13.5 21 12c0-4.28-2.99-7.86-7-8.77v2.06c2.89.86 5 3.54 5 6.71zM4.27 3L3 4.27 7.73 9H3v6h4l5 5v-6.73l4.25 4.25c-.67.52-1.42.93-2.25 1.18v2.06c1.38-.31 2.63-.95 3.69-1.81L19.73 21 21 19.73l-9-9L4.27 3zM12 4L9.91 6.09 12 8.18V4z',
-    volumeLow:      'M18.5 12c0-1.77-1.02-3.29-2.5-4.03v8.05c1.48-.73 2.5-2.25 2.5-4.02zM5 9v6h4l5 5V4L9 9H5z',
-    volumeHigh:     'M3 9v6h4l5 5V4L7 9H3zm13.5 3c0-1.77-1.02-3.29-2.5-4.03v8.05c1.48-.73 2.5-2.25 2.5-4.02zM14 3.23v2.06c2.89.86 5 3.54 5 6.71s-2.11 5.85-5 6.71v2.06c4.01-.91 7-4.49 7-8.77s-2.99-7.86-7-8.77z',
-    fullscreen:     'M7 14H5v5h5v-2H7v-3zm-2-4h2V7h3V5H5v5zm12 7h-3v2h5v-5h-2v3zM14 5v2h3v3h2V5h-5z',
-    exitFullscreen: 'M5 16h3v3h2v-5H5v2zm3-8H5v2h5V5H8v3zm6 11h2v-3h3v-2h-5v5zm2-11V5h-2v5h5V8h-3z',
-    syncLive:       'M12 4V1L8 5l4 4V6c3.31 0 6 2.69 6 6 0 1.01-.25 1.97-.7 2.8l1.46 1.46C19.54 15.03 20 13.57 20 12c0-4.42-3.58-8-8-8zm0 14c-3.31 0-6-2.69-6-6 0-1.01.25-1.97.7-2.8L5.24 7.74C4.46 8.97 4 10.43 4 12c0 4.42 3.58 8 8 8v3l4-4-4-4v3z',
+    play: 'M6 3v18l15-9Z',
+    pause: 'M5 4h5v16H5zM14 4h5v16h-5z',
+    volumeMute: 'M3 9h4l5-5v16l-5-5H3ZM16 9l6 6M22 9l-6 6',
+    volumeHigh: 'M3 9h4l5-5v16l-5-5H3ZM16 8q4 4 0 8M19 5q7 7 0 14',
+    fullscreen: 'M3 9V4h6M15 4h6v5M3 15v5h6M15 20h6v-5',
+    exitFullscreen: 'M9 4v5H3M21 9h-6V4M3 15h6v5M15 20v-5h6',
+    syncLive: 'M20 7v5h-5M20 12a8 8 0 1 0-3 6',
+    gear: 'M9 4l1-2h4l1 2 2 1 2-.2 2 3.5-1.4 1.8v3.8l1.4 1.8-2 3.5-2-.2-2 1-1 2h-4l-1-2-2-1-2 .2-2-3.5 1.4-1.8v-3.8L3 8.3l2-3.5L7 5ZM15.4 12a3.4 3.4 0 1 1-6.8 0 3.4 3.4 0 1 1 6.8 0',
+    tick: 'M4 12l5 5L20 6',
+    swap: 'M4 8h16l-4-4M20 16H4l4 4',
+    edit: 'M4 16 16.7 3.3a2 2 0 0 1 2.8 0l1.2 1.2a2 2 0 0 1 0 2.8L8 20l-5 1 1-5ZM14 6l4 4M4 16l4 4',
+    close: 'M6 6l12 12M18 6 6 18',
+    volumeLow: 'M3 9h4l5-5v16l-5-5H3ZM16 8q4 4 0 8',
   };
 
   /**
@@ -270,7 +279,16 @@
     const NS  = 'http://www.w3.org/2000/svg';
     const svg = document.createElementNS(NS, 'svg');
     svg.setAttribute('viewBox', '0 0 24 24');
-    svg.setAttribute('fill', 'currentColor');
+    svg.setAttribute('aria-hidden', 'true');
+    if (name === 'play' || name === 'pause') {
+      svg.setAttribute('fill', 'currentColor');
+    } else {
+      svg.setAttribute('fill', 'none');
+      svg.setAttribute('stroke', 'currentColor');
+      svg.setAttribute('stroke-width', '1.9');
+      svg.setAttribute('stroke-linecap', 'round');
+      svg.setAttribute('stroke-linejoin', 'round');
+    }
     const path = document.createElementNS(NS, 'path');
     path.setAttribute('d', iconPaths[name] ?? '');
     svg.appendChild(path);
@@ -528,7 +546,21 @@
       || variants[variants.length - 1];
   }
 
-  function bindQualitySelector(hls, select) {
+  function createQualityControl() {
+    const quality = document.createElement('div');
+    quality.id = 'ks-quality-wrap';
+    const trigger = document.createElement('button');
+    trigger.id = 'ks-quality';
+    trigger.type = 'button';
+    trigger.className = 'ks-ctrl-btn';
+    trigger.setAttribute('aria-label', 'Video quality');
+    trigger.setAttribute('aria-expanded', 'false');
+    trigger.hidden = quality.hidden = true;
+    quality.appendChild(trigger);
+    return quality;
+  }
+
+  function bindQualitySelector(hls, quality) {
     let preference = 'best';
     try {
       const stored = GM_getValue('ksQuality', 'best');
@@ -537,57 +569,132 @@
       }
     } catch { console.warn('[KickSwap] Could not read quality preference.'); }
 
-    let variants;
+    const trigger = quality.firstChild;
+    const label = document.createElement('span');
+    label.id = 'ks-quality-label';
+    trigger.appendChild(makeIcon('gear'));
+    trigger.appendChild(label);
+    const menu = document.createElement('div');
+    menu.id = 'ks-quality-menu';
+    menu.setAttribute('role', 'group');
+    menu.setAttribute('aria-label', 'Video quality');
+    trigger.setAttribute('aria-controls', menu.id);
+    menu.hidden = true;
+
+    const header = document.createElement('div');
+    header.textContent = 'Video quality';
+    const close = document.createElement('button');
+    close.type = 'button';
+    close.id = 'ks-quality-close';
+    close.setAttribute('aria-label', 'Close quality menu');
+    close.appendChild(makeIcon('close'));
+    header.appendChild(close);
+    menu.appendChild(header);
+    const list = document.createElement('div');
+    list.id = 'ks-quality-options';
+    menu.appendChild(list);
+    quality.appendChild(menu);
+
+    let variants, selected;
     const options = new Map();
-    const addOption = (key, label) => {
-      const option = document.createElement('option');
-      option.value = key;
-      option.textContent = label;
-      options.set(key, { option, label });
-      select.appendChild(option);
+    function closeMenu(restoreFocus = false) {
+      menu.hidden = true;
+      trigger.setAttribute('aria-expanded', 'false');
+      if (restoreFocus) trigger.focus();
+    }
+    trigger.addEventListener('click', () => {
+      if (!menu.hidden) return closeMenu();
+      if (quality.hidden || hls !== hlsInstance) return;
+      menu.hidden = false;
+      trigger.setAttribute('aria-expanded', 'true');
+      selected.focus();
+    });
+    close.addEventListener('click', () => closeMenu(true));
+    const dismiss = event => {
+      if (!menu.hidden && !quality.contains(event.target)) closeMenu();
     };
+    addTrackedListener(document, 'pointerdown', dismiss, true);
+    addTrackedListener(document, 'focusin', dismiss, true);
+
+    function navigate(event) {
+      if (menu.hidden || event.altKey || event.metaKey || event.ctrlKey) return;
+      const buttons = [...options.values()];
+      const index = buttons.indexOf(event.target);
+      switch (event.key) {
+        case 'Escape': closeMenu(true); break;
+        case 'Home': buttons[0].focus(); break;
+        case 'End': buttons.at(-1).focus(); break;
+        case 'ArrowUp': buttons.at(index > 0 ? index - 1 : -1).focus(); break;
+        case 'ArrowDown': buttons[(index + 1) % buttons.length].focus(); break;
+        default: return;
+      }
+      event.preventDefault();
+      event.stopPropagation();
+    }
+    close.addEventListener('keydown', navigate);
+    trigger.addEventListener('keydown', navigate);
 
     function showPlaying(index) {
-      if (hls !== hlsInstance) return;
+      if (hls !== hlsInstance || !variants.length) return;
       const playing = qualityVariant(hls.levels[index], index)?.label;
-      for (const [key, { option, label }] of options) {
-        const show = key === select.value && playing && label !== playing;
-        option.textContent = show ? `${label} (${playing})` : label;
-      }
+      const actual = playing || preferredVariant(variants, preference).label;
+      label.textContent = preference === 'auto' ? 'Auto · ' + actual : actual;
+      trigger.setAttribute('aria-label', 'Video quality: ' + label.textContent);
     }
 
     function applyPreference() {
       const target = preferredVariant(variants, preference);
-      const automatic = preference === 'auto';
-      select.value = options.has(preference) ? preference : target.key;
-      select.title = options.has(preference)
+      selected = options.get(preference) || options.get(target.key);
+      for (const button of options.values()) {
+        button.setAttribute('aria-pressed', String(button === selected));
+      }
+      trigger.title = options.has(preference)
         ? 'Video quality'
         : `Video quality · ${preference} unavailable, using ${target.label}`;
-      // Switching nextLevel keeps the current fragment playing. -1 restores ABR.
-      hls.nextLevel = automatic ? -1 : target.index;
+      // Keep the playing fragment intact. -1 restores adaptive bitrate.
+      hls.nextLevel = preference === 'auto' ? -1 : target.index;
       showPlaying(hls.currentLevel);
+    }
+
+    function addOption(key, text, detail) {
+      const button = document.createElement('button');
+      button.type = 'button';
+      button.value = key;
+      button.setAttribute('data-level', key);
+      button.textContent = text;
+      if (detail) {
+        const hint = document.createElement('small');
+        hint.textContent = detail;
+        button.appendChild(hint);
+      }
+      button.appendChild(makeIcon('tick'));
+      button.addEventListener('keydown', navigate);
+      button.addEventListener('click', () => {
+        if (hls !== hlsInstance || options.get(key) !== button) return;
+        preference = key;
+        applyPreference();
+        closeMenu(true);
+        try { GM_setValue('ksQuality', preference); }
+        catch { console.warn('[KickSwap] Could not persist quality preference.'); }
+      });
+      options.set(key, button);
+      list.appendChild(button);
     }
 
     function refresh() {
       if (hls !== hlsInstance) return;
       variants = qualityVariants(hls.levels || []);
-      select.hidden = variants.length < 2;
+      quality.hidden = trigger.hidden = variants.length < 2;
+      if (quality.hidden) closeMenu();
       options.clear();
-      while (select.firstChild) select.removeChild(select.firstChild);
+      while (list.firstChild) list.removeChild(list.firstChild);
       if (!variants.length) return;
-      addOption('best', 'Best Available');
-      addOption('auto', 'Auto');
+      addOption('best', 'Best Available', variants[0].label);
+      addOption('auto', 'Auto', 'Adaptive');
       for (const variant of variants) addOption(variant.key, variant.label);
       applyPreference();
+      if (!menu.hidden) selected.focus();
     }
-
-    addTrackedListener(select, 'change', () => {
-      if (hls !== hlsInstance || !options.has(select.value)) return;
-      preference = select.value;
-      applyPreference();
-      try { GM_setValue('ksQuality', preference); }
-      catch { console.warn('[KickSwap] Could not persist quality preference.'); }
-    });
     hls.on(Hls.Events.LEVEL_SWITCHED, (_, data) => showPlaying(data.level));
     hls.on(Hls.Events.LEVELS_UPDATED, refresh);
     refresh();
@@ -741,14 +848,16 @@
   })();
 
   // ─── Player ───────────────────────────────────────────────────────────────
-  function destroyKickPlayer() {
+  function destroyKickPlayer(nextBadge) {
     generation++;
     initInProgress = false;
     clearTimeout(retryResetTimer);
     retryResetTimer = null;
+    clearTimeout(retryBadgeTimer);
+    retryBadgeTimer = null;
     clearTimeout(retryTimer);
     retryTimer = null;
-    document.getElementById('ks-offline-badge')?.remove();
+    removePanelNotice?.();
     for (const { target, type, fn, capture } of cleanupListeners) {
       try { target.removeEventListener(type, fn, !!capture); } catch {}
     }
@@ -789,7 +898,7 @@
     _playerContainerCache = null;
 
     restoreTwitchVideo();
-    updateUiBadge();
+    updateUiBadge(nextBadge);
   }
 
   function addTrackedListener(target, type, fn, capture) {
@@ -815,48 +924,38 @@
     twitchState = null;
   }
 
-  // ─── Stream-ended toast ───────────────────────────────────────────────────
-  function showStreamEndedToast(playerContainer) {
-    if (!playerContainer) return;
-    if (document.getElementById('ks-ended-toast')) return;
-
-    const toast = document.createElement('div');
-    toast.id = 'ks-ended-toast';
-    toast.textContent = 'Kick stream ended — switching back to Twitch';
-    playerContainer.appendChild(toast);
-
-    setTimeout(() => {
-      if (toast.parentNode) toast.parentNode.removeChild(toast);
-    }, 4000);
+  function playbackFailed(message = 'Kick playback failed. Back on Twitch.') {
+    destroyKickPlayer();
+    showPanelNotice('failure', message);
   }
 
   function startHlsPlayback(hlsUrl, quality) {
     if (!overlayVideo) return;
     const video = overlayVideo;
-    const removeClickPrompt = () => {
-      const p = document.getElementById('ks-click-prompt');
-      if (p && p.parentNode) p.parentNode.removeChild(p);
-    };
-
-    const showClickPrompt = () => {
-      if (document.getElementById('ks-click-prompt') || !overlayContainer) return;
-      const prompt = document.createElement('div');
+    function showPlayPrompt() {
+      if (video !== overlayVideo || retryTimer !== null || document.getElementById('ks-click-prompt')) return;
+      const prompt = document.createElement('button');
       prompt.id = 'ks-click-prompt';
+      prompt.type = 'button';
+      prompt.textContent = 'Play Kick';
+      prompt.setAttribute('aria-label', 'Play Kick');
       prompt.appendChild(makeIcon('play'));
       prompt.addEventListener('click', () => {
-        removeClickPrompt();
+        prompt.remove();
         video.muted = volumeCache.muted;
         doPlay();
       }, { once: true });
       overlayContainer.appendChild(prompt);
-    };
+      updateUiBadge('blocked');
+      autoShowControls();
+    }
 
     // A site visit may allow muted playback only. Keep that restriction local
     // to this video so the next channel still uses the viewer's preference.
     video.volume = volumeCache.volume;
     video.muted = volumeCache.muted;
     addTrackedListener(video, 'playing', () => {
-      if (video !== overlayVideo || isKickActive) return;
+      if (video !== overlayVideo || isKickActive || retryTimer !== null) return;
       isKickActive = true;
       if (hlsRetryCount > 0) {
         retryResetTimer = setTimeout(() => {
@@ -866,7 +965,7 @@
       syncVolUI?.(video.volume, video.muted);
       updateUiBadge();
       autoShowControls();
-      removeClickPrompt();
+      document.getElementById('ks-click-prompt')?.remove();
     });
 
     const doPlay = async () => {
@@ -874,26 +973,26 @@
       try {
         await video.play();
       } catch (error) {
-        if (video !== overlayVideo || error.name === 'AbortError') return;
+        if (video !== overlayVideo || retryTimer !== null || error.name === 'AbortError') return;
         if (error.name !== 'NotAllowedError') {
           console.warn('[KickSwap] Playback could not start.', error.name);
-          destroyKickPlayer();
+          playbackFailed();
           return;
         }
         if (!video.muted) {
           video.muted = true;
           return doPlay();
         }
-        showClickPrompt();
+        showPlayPrompt();
       }
     };
 
     if (!Hls.isSupported()) {
       if (!validateHlsUrl(hlsUrl) || !video.canPlayType('application/vnd.apple.mpegurl')) {
-        destroyKickPlayer();
+        playbackFailed();
         return;
       }
-      addTrackedListener(video, 'error', destroyKickPlayer);
+      addTrackedListener(video, 'error', () => playbackFailed());
       video.src = hlsUrl;
       doPlay();
       return;
@@ -921,7 +1020,14 @@
           data.response ? `HTTP ${data.response.code}` : ''
         );
         if (currentKickUser) cacheDelete(currentKickUser);
-        retryTimer = setTimeout(safeReInit, RETRY_DELAY_MS);
+        document.getElementById('ks-click-prompt')?.remove();
+        // Keep the first second quiet. The source badge is the only retry indicator.
+        retryBadgeTimer = setTimeout(() => {
+          if (video === overlayVideo && retryTimer !== null) updateUiBadge('recovery');
+        }, 1000);
+        retryTimer = setTimeout(function retryKickPlayback() {
+          if (video === overlayVideo) return safeReInit('retry');
+        }, RETRY_DELAY_MS);
       } else {
         // Second fatal error: restore Twitch without claiming the stream ended.
         console.warn(
@@ -930,7 +1036,7 @@
           data.response ? `HTTP ${data.response.code}` : ''
         );
         if (currentKickUser) cacheDelete(currentKickUser);
-        destroyKickPlayer();
+        playbackFailed("Couldn't reconnect. Back on Twitch.");
       }
     });
     const instance = hlsInstance;
@@ -940,12 +1046,8 @@
 
   // ─── Control Bar ──────────────────────────────────────────────────────────
 
-  // ── [P6] autoShowControls with cancellable timer ──────────────────────────
-  // The original implementation created a new uncancellable setTimeout on every
-  // call. If doPlay() was invoked more than once (e.g. after a retry), orphaned
-  // timers could hide controls that should still be visible. The module-level
-  // _autoShowTimer handle allows each call to cancel the previous pending hide
-  // before scheduling a new one, and destroyKickPlayer() clears it on teardown.
+  // The introductory timer and pointer hover are independent: expiring the
+  // timer must not hide controls while the pointer is still inside the player.
   function autoShowControls() {
     const bar   = document.getElementById('ks-controls');
     const panel = document.getElementById('ks-ui-panel');
@@ -956,8 +1058,6 @@
     clearTimeout(_autoShowTimer);
     _autoShowTimer = setTimeout(() => {
       _autoShowTimer = null;
-      // Only hide if the user isn't already hovering
-      if (overlayContainer && overlayContainer.matches(':hover')) return;
       if (bar)   bar.classList.remove('ks-visible');
       if (panel) panel.classList.remove('ks-visible');
     }, 2500);
@@ -980,30 +1080,37 @@
     const playBtn = document.createElement('button');
     playBtn.id        = 'ks-play-btn';
     playBtn.className = 'ks-ctrl-btn';
-    playBtn.title      = 'Play / Pause (Space)';
-    playBtn.setAttribute('aria-label', 'Play / Pause');
-    setIcon(playBtn, 'pause');
-
-    playBtn.addEventListener('click', () => {
+    playBtn.type = 'button';
+    function togglePlay() {
+      const prompt = document.getElementById('ks-click-prompt');
+      if (prompt) return prompt.click();
       if (!overlayVideo) return;
-      overlayVideo.paused ? overlayVideo.play().catch(() => {}) : overlayVideo.pause();
-    });
-
-    addTrackedListener(overlayVideo, 'pause', () => { setIcon(playBtn, 'play');  });
-    addTrackedListener(overlayVideo, 'play',  () => { setIcon(playBtn, 'pause'); });
+      if (overlayVideo.paused) overlayVideo.play().catch(() => {});
+      else overlayVideo.pause();
+    }
+    function updatePlayButton() {
+      if (!overlayVideo) return;
+      const action = overlayVideo.paused ? 'Play' : 'Pause';
+      playBtn.title = action + ' (Space)';
+      playBtn.setAttribute('aria-label', action);
+      setIcon(playBtn, overlayVideo.paused ? 'play' : 'pause');
+    }
+    playBtn.addEventListener('click', togglePlay);
+    addTrackedListener(overlayVideo, 'pause', updatePlayButton);
+    addTrackedListener(overlayVideo, 'play', updatePlayButton);
+    updatePlayButton();
 
     // Mute
     const muteBtn = document.createElement('button');
     muteBtn.id        = 'ks-mute-btn';
     muteBtn.className = 'ks-ctrl-btn';
-    muteBtn.title      = 'Mute / Unmute (M)';
-    muteBtn.setAttribute('aria-label', 'Mute / Unmute');
-    setIcon(muteBtn, 'volumeHigh');
+    muteBtn.type = 'button';
 
     // Volume slider
     const volSlider = document.createElement('input');
     volSlider.id    = 'ks-vol-slider';
     volSlider.type  = 'range';
+    volSlider.setAttribute('aria-label', 'Volume');
     volSlider.min   = '0';
     volSlider.max   = '1';
     volSlider.step  = '0.02';
@@ -1044,6 +1151,7 @@
 
     // Go-Live / sync-to-live-edge button
     const syncBtn = document.createElement('button');
+    syncBtn.type = 'button';
     syncBtn.id        = 'ks-sync-btn';
     syncBtn.className = 'ks-ctrl-btn';
     syncBtn.title      = 'Jump to live edge (L)';
@@ -1052,7 +1160,11 @@
     syncBtn.addEventListener('click', () => syncToLive());
 
     // LIVE badge
-    const liveBadge = document.createElement('div');
+    const liveBadge = document.createElement('button');
+    liveBadge.type = 'button';
+    liveBadge.title = syncBtn.title;
+    liveBadge.setAttribute('aria-label', 'Jump to live edge');
+    liveBadge.addEventListener('click', syncToLive);
     liveBadge.id          = 'ks-live-badge';
     liveBadge.textContent = 'LIVE';
 
@@ -1070,14 +1182,12 @@
     const right = document.createElement('div');
     right.className = 'ks-ctrl-group';
 
-    const quality = document.createElement('select');
-    quality.id = 'ks-quality';
-    quality.hidden = true;
-    quality.setAttribute('aria-label', 'Video quality');
+    const quality = createQualityControl();
     right.appendChild(quality);
 
     // Fullscreen
     const fsBtn = document.createElement('button');
+    fsBtn.type = 'button';
     fsBtn.id        = 'ks-fs-btn';
     fsBtn.className = 'ks-ctrl-btn';
     fsBtn.title      = 'Fullscreen (F)';
@@ -1096,16 +1206,15 @@
     // ── Keyboard shortcuts ────────────────────────────────────────────────
     const HANDLED_KEYS = new Set(['Space', 'KeyM', 'KeyF', 'KeyL']);
     const onKeyDown = (e) => {
-      const tag = e.target.tagName;
-      if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || e.target.isContentEditable) return;
-      if (!overlayVideo) return;
-      if (!HANDLED_KEYS.has(e.code)) return;
+      if (!overlayVideo || !HANDLED_KEYS.has(e.code) || e.defaultPrevented ||
+          e.repeat || e.isComposing || e.altKey || e.ctrlKey || e.metaKey || e.shiftKey) return;
+      const target = e.target;
+      if (['INPUT', 'TEXTAREA', 'SELECT'].includes(target.tagName) || target.isContentEditable ||
+          target.closest?.('button, a, [role="button"], [role="link"], [role="textbox"], [role="menuitem"], [role="slider"]')) return;
       e.preventDefault();
       e.stopPropagation();
       e.stopImmediatePropagation();
-      if (e.code === 'Space') {
-        overlayVideo.paused ? overlayVideo.play().catch(() => {}) : overlayVideo.pause();
-      }
+      if (e.code === 'Space') togglePlay();
       if (e.code === 'KeyM') toggleMute();
       if (e.code === 'KeyF') toggleFullscreen();
       if (e.code === 'KeyL') syncToLive();
@@ -1124,10 +1233,13 @@
     return { bar, quality, syncVolUI: _syncVolUI };
 
     function _syncVolUI(v, m) {
+      const action = m || v === 0 ? 'Unmute' : 'Mute';
+      muteBtn.title = action + ' (M)';
+      muteBtn.setAttribute('aria-label', action);
       setIcon(muteBtn, (m || v === 0) ? 'volumeMute' : v < 0.5 ? 'volumeLow' : 'volumeHigh');
       volSlider.value   = m ? '0' : String(v);
       const pct = (m ? 0 : v) * 100;
-      volSlider.style.background = `linear-gradient(to right, #fff ${pct}%, rgba(255,255,255,0.3) ${pct}%)`;
+      volSlider.style.background = `linear-gradient(to right, #fff ${pct}%, rgba(255,255,255,0.3) ${pct}%) center / 100% 4px no-repeat`;
     }
   }
 
@@ -1204,24 +1316,11 @@
       overlayContainer.appendChild(uiPanel);
     }
 
-    // ── [P5] Close over element references for hover show/hide ────────────
-    // The original code called document.getElementById('ks-controls') and
-    // document.getElementById('ks-ui-panel') on every mouseenter/mouseleave
-    // event. While getElementById is O(1), closing over the already-created
-    // element references is free and makes the lookup intent explicit.
-    const controlBarEl = controlBar;   // direct reference, no lookup needed
-    const panelEl      = uiPanel;      // direct reference, no lookup needed
-
-    const showControls = () => {
-      controlBarEl?.classList.add('ks-visible');
-      panelEl?.classList.add('ks-visible');
-    };
-    const hideControls = () => {
-      controlBarEl?.classList.remove('ks-visible');
-      panelEl?.classList.remove('ks-visible');
-    };
-    addTrackedListener(overlayContainer, 'mouseenter', showControls);
-    addTrackedListener(overlayContainer, 'mouseleave', hideControls);
+    // Hover and keyboard focus must outlive the introductory fade timer.
+    addTrackedListener(overlayContainer, 'mouseenter', () => controlBar.classList.add('ks-hover'));
+    addTrackedListener(overlayContainer, 'mouseleave', () => {
+      controlBar.classList.remove('ks-visible', 'ks-hover');
+    });
 
     // ── [P7] ResizeObserver with equality guard ────────────────────────────
     // The original callback wrote overlayContainer.style.width/height = '100%'
@@ -1297,388 +1396,591 @@
       const style = document.createElement('style');
       style.id = 'ks-styles';
       style.textContent = `
-        #ks-ui-panel {
+        #ks-ui-panel, .ks-notice {
+          --ks-inset: clamp(8px, 3%, 14px);
           position: absolute;
-          top: 10px;
-          left: 10px;
           z-index: 201;
-          display: flex;
-          align-items: center;
-          gap: 6px;
-          font-family: 'Inter', sans-serif;
-          pointer-events: none;
-          opacity: 0;
-          transition: opacity 0.2s ease;
+          left: var(--ks-inset);
+          font: 500 12px/1.35 Inter, "Segoe UI", sans-serif;
+          color: #fafafd;
+          text-align: left;
         }
-        #ks-badge {
+        #ks-ui-panel, #ks-ui-panel *, .ks-notice, .ks-notice * { box-sizing: border-box; }
+        #ks-ui-panel {
+          container-type: size;
+          top: var(--ks-inset);
+          bottom: 6px;
+          right: var(--ks-inset);
+          display: flex;
+          flex-direction: column;
+          align-items: flex-start;
+          gap: 8px;
+          opacity: 0;
+          transition: opacity .2s;
+          pointer-events: none;
+        }
+        #ks-ui-panel:is(.ks-visible, .ks-hover, :focus-within, :has(#ks-edit-btn[aria-expanded=true])),
+        :hover > #ks-ui-panel { opacity: 1; }
+        #ks-ui-panel:is(.ks-visible, .ks-hover, :focus-within, :has(#ks-edit-btn[aria-expanded=true])) > *,
+        :hover > #ks-ui-panel > * { pointer-events: auto; }
+        #ks-source-tools, #ks-badge, #ks-ui-panel button, .ks-notice button {
           display: flex;
           align-items: center;
           gap: 6px;
-          background: rgba(14, 12, 19, 0.94);
-          border: 1px solid #b78aff80;
-          border-radius: 4px;
-          padding: 3px 8px;
-          font-size: 11px;
-          font-weight: 700;
-          letter-spacing: 0.06em;
-          color: #c79aff;
+        }
+        #ks-source-tools { flex-wrap: wrap; flex: none; max-width: 100%; }
+        #ks-ui-panel button, .ks-notice button {
+          justify-content: center;
+          color: inherit;
+          font: inherit;
+          font-weight: 600;
+          cursor: pointer;
+          border: 0;
+          border-radius: 6px;
+          background: transparent;
+          padding: 0;
+        }
+        #ks-badge, #ks-source-tools button {
+          height: 30px;
+          padding: 0 10px;
+          background: #111116f5;
+          border: 1px solid #ffffff38;
+          border-radius: 8px;
+          box-shadow: 0 1px 4px #0003;
+          white-space: nowrap;
           user-select: none;
         }
+        #ks-ui-panel svg, .ks-notice svg { width: 16px; height: 16px; flex: none; }
+        #ks-source-tools #ks-edit-btn { width: 30px; padding: 0; }
+        #ks-badge { color: #c5a0ff; border-color: #c5a0ff80; letter-spacing: .55px; font-weight: 750; }
         #ks-badge-dot {
-          width: 7px;
-          height: 7px;
+          width: 7px; height: 7px;
           border-radius: 50%;
           background: currentColor;
-          box-shadow: 0 0 6px currentColor;
+          box-shadow: 0 0 7px currentColor;
         }
-        #ks-badge.kick-active { color: #53fc18; border-color: #53fc1880; }
+        #ks-badge.kick-active, #ks-badge.ks-blocked { color: #80fa4c; border-color: #80fa4c80; }
         #ks-badge.ks-checking { color: #ddd; border-color: #ffffff40; }
-        #ks-badge.ks-checking #ks-badge-dot { animation: ks-pulse 1s ease-in-out infinite; }
-        @keyframes ks-pulse { 0%,100% { opacity: 1; } 50% { opacity: 0.35; } }
-        #ks-edit-btn {
-          background: rgba(0,0,0,0.72);
-          border: 1px solid rgba(255,255,255,0.12);
-          border-radius: 4px;
-          color: #aaa;
-          font-size: 13px;
-          padding: 2px 7px;
-          cursor: pointer;
-          user-select: none;
-          transition: color 0.2s, border-color 0.2s;
+        #ks-ui-panel:has(.ks-recovery) { opacity: 1; }
+        #ks-ui-panel:has(.ks-recovery):not(:hover, :focus-within, .ks-hover, .ks-visible) #ks-source-tools button { visibility: hidden; }
+        #ks-badge.ks-recovery { color: #ffce77; border-color: #ffce7780; }
+        @media (prefers-reduced-motion: no-preference) {
+          #ks-badge:is(.ks-checking,.ks-recovery) #ks-badge-dot { animation: ks-pulse 1s ease-in-out infinite; }
         }
-        #ks-edit-btn:hover { color: #fff; border-color: rgba(255,255,255,0.35); }
-        #ks-twitch-btn {
-          background: rgba(14, 12, 19, 0.88);
-          border: 1px solid #ffffff40;
-          border-radius: 4px;
-          color: #eee;
-          font-size: 11px;
-          font-weight: 600;
-          padding: 2px 7px;
-          cursor: pointer;
-          user-select: none;
-          transition: color 0.2s, border-color 0.2s, background 0.2s;
-        }
-        #ks-twitch-btn:hover, #ks-twitch-btn:focus-visible { color: #fff; border-color: #fff; }
+        @keyframes ks-pulse { 50% { opacity: .35; } }
+        #ks-ui-panel :focus-visible, .ks-notice :focus-visible { outline: 2px solid #fff; outline-offset: 2px; }
         #ks-edit-form {
+          width: min(280px, 100%);
+          min-height: 0;
+          overflow-y: auto;
+          overscroll-behavior: contain;
+          background: #17171e;
+          border: 1px solid #ffffff2b;
+          border-radius: 12px;
+          box-shadow: 0 8px 32px #0006;
+          padding: 10px 14px 14px;
+          color: #c5c4ce;
+        }
+        #ks-edit-form[hidden], #ks-edit-error[hidden] { display: none; }
+        #ks-edit-heading, #ks-channel-row, #ks-edit-actions {
           display: flex;
           align-items: center;
-          gap: 5px;
-          background: rgba(0,0,0,0.82);
-          border: 1px solid rgba(255,255,255,0.15);
-          border-radius: 4px;
-          padding: 4px 8px;
+          justify-content: space-between;
+          gap: 6px;
         }
+        #ks-edit-heading { color: #f7f7fa; font-weight: 700; font-size: 14px; margin-bottom: 8px; }
+        #ks-ui-panel #ks-edit-close, .ks-notice button { width: 28px; height: 28px; flex: none; }
+        #ks-channel-row { padding-bottom: 10px; border-bottom: 1px solid #36363f; margin-bottom: 10px; }
+        #ks-channel-name { color: #c5a0ff; font-size: 13px; overflow-wrap: anywhere; }
         #ks-username-input {
-          background: transparent;
-          border: none;
-          border-bottom: 1px solid rgba(255,255,255,0.3);
+          display: block;
+          width: 100%;
+          margin-top: 5px;
+          padding: 7px 10px;
+          border: 1px solid #63636f;
+          border-radius: 6px;
+          background: #0e0e13;
           color: #fff;
-          font-family: inherit;
-          font-size: 11px;
-          outline: none;
-          width: 110px;
-          padding: 2px 0;
+          font: 400 14px/1.4 Inter, "Segoe UI", sans-serif;
         }
-        #ks-save-btn, #ks-clear-btn {
-          background: transparent;
-          border: 1px solid rgba(255,255,255,0.2);
-          border-radius: 3px;
-          color: #ccc;
-          font-size: 10px;
-          padding: 2px 7px;
+        #ks-username-input[aria-invalid=true] { border-color: #ff7888; }
+        #ks-edit-error { margin-top: 6px; color: #ff98a6; }
+        #ks-edit-actions { margin-top: 14px; flex-wrap: wrap; color: #fff; }
+        #ks-edit-actions button { padding: 0 12px; min-height: 32px; background: #303037; }
+        #ks-ui-panel button:is(:hover,:focus-visible,[aria-expanded=true]), .ks-notice button:hover { background: #414149; }
+        #ks-edit-actions #ks-save-btn { min-width: 72px; color: #0a1e0b; background: #80fa4c; }
+        #ks-edit-actions #ks-save-btn:hover { background: #a0ff79; }
+        #ks-edit-actions button:disabled { opacity: .6; cursor: wait; }
+        .ks-notice {
+          top: calc(var(--ks-inset) + 39px);
+          z-index: 200;
+          display: flex;
+          align-items: center;
+          gap: 8px;
+          max-width: calc(100% - 2 * var(--ks-inset));
+          padding: 5px 6px 5px 12px;
+          border: 1px solid #ffffff35;
+          border-radius: 8px;
+          background: #18181f;
+          box-shadow: 0 4px 18px #0003;
+          overflow-wrap: anywhere;
           cursor: pointer;
-          font-family: inherit;
-          transition: background 0.2s, color 0.2s;
         }
-        #ks-save-btn:hover  { background: #53fc18; color: #000; border-color: #53fc18; }
-        #ks-clear-btn:hover { background: rgba(255,255,255,0.1); color: #fff; }
+        #ks-edit-actions button[data-confirmed] { opacity: 1; cursor: default; }
+        @media (pointer: coarse) {
+          #ks-badge, #ks-ui-panel button, .ks-notice button { min-height: 44px; }
+          #ks-source-tools { pointer-events: auto; }
+          #ks-ui-panel { opacity: 1; }
+          #ks-username-input { font-size: 16px; }
+          .ks-notice { top: calc(var(--ks-inset) + 52px); }
+        }
 
-        /* ── Control bar ── */
+        /* A short player cannot fit the editor below the source toolbar. */
+        @container (max-height: 248px) {
+          #ks-ui-panel:has(#ks-edit-form:not([hidden])) #ks-source-tools { display: none; }
+          #ks-edit-form { padding: 5px 10px 9px; width: min(312px, 100%); }
+          #ks-edit-heading { margin: 0; font-size: 13px; }
+          #ks-channel-row { padding: 0; margin: 0 0 5px; border: 0; }
+          #ks-username-input { margin-top: 2px; padding: 4px 8px; }
+          #ks-edit-actions { margin-top: 7px; }
+          #ks-edit-error { margin: 3px 0 0; font-size: 11px; }
+        }
+        #ks-overlay-container { container-type: size; }
+        @container (max-height: 310px) {
+          #ks-overlay-container:has(#ks-edit-form:not([hidden])) #ks-controls,
+          #ks-overlay-container:has(#ks-quality[aria-expanded=true]) #ks-ui-panel {
+            visibility: hidden;
+          }
+        }
         #ks-controls {
           position: absolute;
-          bottom: 0;
-          left: 0;
-          right: 0;
+          inset: auto 0 0;
+          height: 48px;
+          padding: 0 12px 6px;
           display: flex;
           align-items: center;
-          padding: 0 8px 6px;
-          height: 48px;
           box-sizing: border-box;
-          background: linear-gradient(to top, rgba(0,0,0,0.82) 0%, rgba(0,0,0,0.3) 80%, transparent 100%);
+          font: 600 12px/1.35 Inter, "Segoe UI", sans-serif;
+          color: #fafafd;
+          container-type: inline-size;
           z-index: 102;
           opacity: 0;
           pointer-events: none;
-          transition: opacity 0.2s ease;
+          transition: opacity .18s ease;
         }
-        :hover:not(#ks-overlay-container) > #ks-ui-panel,
-        #ks-ui-panel:focus-within,
+        #ks-controls::before {
+          content: "";
+          position: absolute;
+          z-index: -1;
+          inset: -48px 0 0;
+          background: linear-gradient(transparent, #06061355 40%, #04040bf2);
+          pointer-events: none;
+        }
         #ks-controls.ks-visible,
+        #ks-controls.ks-hover,
         #ks-overlay-container:hover > #ks-controls,
-        #ks-controls:has(#ks-quality:focus-visible),
-        #ks-ui-panel.ks-visible {
-          opacity: 1 !important;
-          pointer-events: auto !important;
+        #ks-controls:has(:focus-visible, #ks-quality[aria-expanded="true"]) {
+          opacity: 1;
+          pointer-events: auto;
         }
-        .ks-ctrl-group {
-          display: flex;
-          align-items: center;
-          gap: 2px;
-        }
-        .ks-ctrl-btn {
-          background: transparent;
-          border: none;
-          color: rgba(255,255,255,0.9);
-          cursor: pointer;
-          width: 36px;
-          height: 36px;
-          padding: 6px;
-          border-radius: 4px;
-          display: flex;
+        #ks-controls .ks-ctrl-group { display: flex; align-items: center; gap: 3px; }
+        #ks-controls .ks-ctrl-btn, #ks-live-badge {
+          display: inline-flex;
           align-items: center;
           justify-content: center;
-          flex-shrink: 0;
-          transition: color 0.1s, background 0.1s;
-        }
-        .ks-ctrl-btn:hover { color: #fff; background: rgba(255,255,255,0.12); }
-        .ks-ctrl-btn svg   { width: 20px; height: 20px; display: block; }
-        #ks-vol-slider {
-          -webkit-appearance: none;
-          appearance: none;
-          width: 72px;
-          height: 3px;
-          border-radius: 2px;
-          background: rgba(255,255,255,0.3);
-          outline: none;
+          flex: none;
+          height: 34px;
+          width: 34px;
+          padding: 0;
+          color: inherit;
+          background: transparent;
+          border: 0;
+          border-radius: 7px;
           cursor: pointer;
-          margin: 0 4px;
+        }
+        #ks-controls .ks-ctrl-btn:is(:hover,:focus-visible), #ks-live-badge:hover { background: #ffffff26; }
+        #ks-controls .ks-ctrl-btn svg { width: 20px; height: 20px; flex: none; }
+        #ks-overlay-container :is(button,input):focus-visible,
+        #ks-ui-panel :is(button,input):focus-visible {
+          outline: 2px solid #fff;
+          outline-offset: 2px;
+        }
+        #ks-vol-slider {
+          appearance: none;
+          width: 76px;
+          height: 24px;
+          border: none;
+          padding: 0;
+          cursor: pointer;
+          margin: 0 8px 0 3px;
         }
         #ks-vol-slider::-webkit-slider-thumb {
-          -webkit-appearance: none;
-          width: 13px; height: 13px;
+          appearance: none;
+          width: 13px;
+          height: 13px;
           border-radius: 50%;
           background: #fff;
-          cursor: pointer;
+        }
+        #ks-vol-slider::-moz-range-thumb {
+          width: 13px;
+          height: 13px;
+          border: 0;
+          border-radius: 50%;
+          background: #fff;
         }
         #ks-live-badge {
-          background: #e91916;
-          color: #fff;
-          font-size: 10px;
-          font-weight: 700;
-          letter-spacing: 0.06em;
-          padding: 2px 6px;
-          border-radius: 3px;
-          margin-left: 8px;
-          user-select: none;
-          flex-shrink: 0;
+          width: auto;
+          padding: 0 7px;
+          gap: 7px;
+          font: 750 11px/1.3 Inter, "Segoe UI", sans-serif;
+          letter-spacing: .06em;
         }
-
-        #ks-controls { container-type: inline-size; }
-        #ks-quality {
-          color-scheme: dark;
-          font: 600 12px/1.4 'Inter', sans-serif;
-          color: white;
-          background: #18181be6;
-          border: 1px solid #ffffff45;
-          border-radius: 5px;
-          cursor: pointer;
-          height: 30px;
-          max-width: 180px;
-          margin: 0 4px;
-          padding: 0 6px;
-          text-overflow: ellipsis;
+        #ks-live-badge::before {
+          content: "";
+          width: 7px;
+          height: 7px;
+          border-radius: 50%;
+          background: #ff515e;
+          box-shadow: 0 0 8px #ff515e99;
         }
-        #ks-quality:hover, #ks-quality:focus-visible { border-color: #53fc18; }
-        #ks-quality option { color: white; background: #18181b; }
-        #ks-quality option:checked { color: #53fc18; }
-        @container (max-width: 480px) {
-          #ks-vol-slider { width: 40px; }
+        @container (max-width: 420px) {
+          #ks-controls .ks-ctrl-group { gap: 1px; }
+          #ks-controls .ks-ctrl-btn { width: 30px; }
+          #ks-live-badge { padding: 0 4px; }
+          #ks-vol-slider { width: 40px; margin: 0 3px; }
+        }
+        @container (max-width: 330px) {
           #ks-live-badge { display: none; }
-          .ks-ctrl-btn { width: 30px; padding: 4px; }
-          #ks-quality { font-size: 11px; max-width: min(170px, 100cqw - 186px); }
         }
-        @container (max-width: 340px) {
+        @container (max-width: 289px) {
           #ks-vol-slider { display: none; }
-          #ks-quality { max-width: min(170px, 100cqw - 136px); }
         }
-
-        /* ── Toasts & overlays ── */
-        #ks-ended-toast {
-          position: absolute;
-          bottom: 60px;
-          left: 50%;
-          transform: translateX(-50%);
-          background: rgba(0,0,0,0.82);
-          color: #fff;
-          font-family: 'Inter', sans-serif;
-          font-size: 13px;
-          padding: 8px 16px;
-          border-radius: 4px;
-          border: 1px solid rgba(255,255,255,0.15);
-          z-index: 300;
-          pointer-events: none;
-          white-space: nowrap;
-          animation: ks-fadein 0.2s ease, ks-fadeout 0.4s ease 3.6s forwards;
-        }
-        @keyframes ks-fadein  { from { opacity: 0; } to { opacity: 1; } }
-        @keyframes ks-fadeout { from { opacity: 1; } to { opacity: 0; } }
-        #ks-offline-badge {
-          position: absolute;
-          top: 12px;
-          left: 50%;
-          transform: translateX(-50%);
-          background: rgba(0,0,0,0.78);
-          color: #bbb;
-          font-family: 'Inter', sans-serif;
-          font-size: 12px;
-          padding: 6px 14px;
-          border-radius: 4px;
-          border: 1px solid rgba(255,255,255,0.12);
-          z-index: 300;
-          white-space: nowrap;
-          cursor: pointer;
-          animation: ks-fadein 0.2s ease, ks-fadeout 0.4s ease 5.6s forwards;
+        @container (max-width: 236px) {
+          #ks-controls #ks-sync-btn { display: none; }
         }
         #ks-click-prompt {
           position: absolute;
-          inset: 0;
-          display: flex;
+          top: 50%;
+          left: 50%;
+          transform: translate(-50%, -50%);
+          display: inline-flex;
           align-items: center;
           justify-content: center;
-          background: rgba(0,0,0,0.35);
-          cursor: pointer;
-          z-index: 150;
+          gap: 10px;
+          padding: 12px 18px;
+          color: #fff;
+          font: 650 15px/1.35 Inter, "Segoe UI", sans-serif;
+          white-space: nowrap;
+          background: #121217;
+          border-radius: 12px;
+          border: 1px solid #ffffff3b;
+          box-shadow: 0 5px 26px #0004;
+          z-index: 101;
         }
-        #ks-click-prompt svg {
-          width: 72px;
-          height: 72px;
-          color: rgba(255,255,255,0.9);
-          filter: drop-shadow(0 2px 8px rgba(0,0,0,0.6));
+        #ks-overlay-container:has(#ks-click-prompt) #ks-overlay-video { filter: brightness(.55); }
+        #ks-click-prompt { cursor: pointer; }
+        #ks-click-prompt:hover { background: #28282f; }
+        #ks-click-prompt svg { order: -1; width: 21px; height: 21px; color: #80fa4c; }
+        #ks-quality-wrap[hidden], #ks-quality-menu[hidden], #ks-quality[hidden] { display: none; }
+        #ks-quality-wrap { position: static; }
+        #ks-controls #ks-quality {
+          width: auto;
+          gap: 7px;
+          padding: 0 9px;
+          font: 600 12px/1.35 'Inter', sans-serif;
+          font-variant-numeric: tabular-nums;
+          white-space: nowrap;
+        }
+        #ks-controls #ks-quality svg, #ks-quality-menu svg { width: 17px; height: 17px; flex: none; }
+        #ks-quality-menu {
+          position: absolute;
+          right: 14px;
+          bottom: calc(100% + 5px);
+          width: min(223px, 100% - 28px);
+          max-height: min(100vh - 76px, 100cqh - 72px);
+          box-sizing: border-box;
+          padding: 6px;
+          overflow-y: auto;
+          overscroll-behavior: contain;
+          scrollbar-width: thin;
+          color-scheme: dark;
+          color: #f7f7fa;
+          background: #17171e;
+          border: 1px solid #ffffff2b;
+          border-radius: 12px;
+          box-shadow: 0 8px 32px #0006;
+          font: 700 14px/1.35 'Inter', sans-serif;
+          font-variant-numeric: tabular-nums;
+          text-align: left;
+        }
+        #ks-quality-menu > div:first-child {
+          display: flex;
+          align-items: center;
+          justify-content: space-between;
+          padding: 0 2px 5px 9px;
+          margin-bottom: 5px;
+          border-bottom: 1px solid #36363f;
+        }
+        #ks-quality-menu button {
+          display: flex;
+          align-items: center;
+          gap: 8px;
+          border: none;
+          border-radius: 6px;
+          background: transparent;
+          color: inherit;
+          cursor: pointer;
+          font: 500 13px/1.35 'Inter', sans-serif;
+          padding: 0 10px;
+          min-height: 32px;
+          width: 100%;
+        }
+        #ks-quality-menu #ks-quality-close { width: 28px; min-height: 28px; padding: 0; justify-content: center; color: #cccbd5; }
+        #ks-quality-menu button:hover { background: #38383f; }
+        #ks-quality-menu button:focus-visible { outline: 2px solid #fff; outline-offset: -2px; }
+        #ks-quality-options button[aria-pressed=true] { color: #80fa4c; background: #223025; font-weight: 650; }
+        #ks-quality-options button[aria-pressed=true]:hover { background: #30402f; }
+        #ks-quality-options button svg { margin-left: auto; }
+        #ks-quality-options button[aria-pressed=false] svg { visibility: hidden; }
+        #ks-quality-options button small { font-size: 11px; color: #b6b5c3; font-weight: 500; }
+        #ks-quality-options button:nth-child(2) { margin-bottom: 11px; position: relative; }
+        #ks-quality-options button:nth-child(2)::after {
+          content: ''; position: absolute; left: 4px; right: 4px; bottom: -6px;
+          border-bottom: 1px solid #36363f;
+        }
+        @container (max-width: 455px) {
+          #ks-controls #ks-quality { padding: 0 6px; gap: 5px; }
+          #ks-quality-menu { right: 10px; }
+        }
+        @media (pointer: coarse) {
+          #ks-quality-menu button, #ks-quality-menu #ks-quality-close { min-height: 44px; }
+          #ks-quality-menu #ks-quality-close { width: 44px; }
+        }
+        #ks-controls:has(#ks-quality[aria-expanded=true]) { z-index: 220; }
+        #ks-controls #ks-quality[aria-expanded=true] { background: #ffffff21; }
+        @media (pointer: coarse) {
+          #ks-controls { opacity: 1; pointer-events: auto; padding-bottom: 0; }
+          #ks-controls .ks-ctrl-btn { min-height: 44px; }
         }
       `;
       document.head.appendChild(style);
     }
 
-    uiPanel = document.createElement('div');
-    uiPanel.id = 'ks-ui-panel';
+    const panel = document.createElement('div');
+    uiPanel = panel;
+    panel.id = 'ks-ui-panel';
 
-    const badge = document.createElement('div');
-    badge.id = 'ks-badge';
+    function add(parent, tag, id, text) {
+      const el = document.createElement(tag);
+      if (id) el.id = id;
+      if (text) el.textContent = text;
+      if (tag === 'button') el.type = 'button';
+      parent.appendChild(el);
+      return el;
+    }
+
+    function iconButton(parent, id, icon, title) {
+      const button = add(parent, 'button', id);
+      button.title = title;
+      button.setAttribute('aria-label', title);
+      button.appendChild(makeIcon(icon));
+      return button;
+    }
+
+    const tools = add(panel, 'div', 'ks-source-tools');
+    const badge = add(tools, 'div', 'ks-badge');
     badge.setAttribute('role', 'status');
-    const badgeDot = document.createElement('span');
-    badgeDot.id = 'ks-badge-dot';
-    const badgeLabel = document.createElement('span');
-    badgeLabel.id = 'ks-badge-label';
-    badge.appendChild(badgeDot);
-    badge.appendChild(badgeLabel);
+    add(badge, 'span', 'ks-badge-dot');
+    add(badge, 'span', 'ks-badge-label');
+    const switchBtn = add(tools, 'button', 'ks-twitch-btn');
+    const editBtn = iconButton(tools, 'ks-edit-btn', 'edit', 'Edit Kick channel');
+    editBtn.setAttribute('aria-expanded', 'false');
+    editBtn.setAttribute('aria-controls', 'ks-edit-form');
 
-    const twitchBtnEl = document.createElement('button');
-    twitchBtnEl.type  = 'button';
-    twitchBtnEl.id    = 'ks-twitch-btn';
-
-    const editBtnEl = document.createElement('button');
-    editBtnEl.type  = 'button';
-    editBtnEl.id    = 'ks-edit-btn';
-    editBtnEl.title = 'Set Kick username for this channel';
-    editBtnEl.textContent = '✎';
-
-    const editForm = document.createElement('div');
-    editForm.id           = 'ks-edit-form';
-    editForm.style.display = 'none';
-
-    const usernameInput = document.createElement('input');
-    usernameInput.id          = 'ks-username-input';
-    usernameInput.type        = 'text';
-    usernameInput.placeholder = 'kick username';
-    usernameInput.maxLength   = 30;
-    usernameInput.spellcheck  = false;
-    usernameInput.autocomplete = 'off';
-
-    const saveBtn = document.createElement('button');
-    saveBtn.id          = 'ks-save-btn';
-    saveBtn.type        = 'button';
-    saveBtn.textContent = 'Save';
-
-    const clearBtn = document.createElement('button');
-    clearBtn.id          = 'ks-clear-btn';
-    clearBtn.type        = 'button';
-    clearBtn.title       = 'Remove mapping, use auto';
-    clearBtn.textContent = 'Auto';
-
-    editForm.appendChild(usernameInput);
-    editForm.appendChild(saveBtn);
-    editForm.appendChild(clearBtn);
-
-    uiPanel.appendChild(badge);
-    uiPanel.appendChild(twitchBtnEl);
-    uiPanel.appendChild(editBtnEl);
-    uiPanel.appendChild(editForm);
-
-    const panelParent = overlayContainer || playerContainer;
-    panelParent.appendChild(uiPanel);
+    const form = add(panel, 'div', 'ks-edit-form');
+    form.hidden = true;
+    form.setAttribute('role', 'group');
+    form.setAttribute('aria-label', 'Channel match');
+    const heading = add(form, 'div', 'ks-edit-heading', 'Channel match');
+    const closeBtn = iconButton(heading, 'ks-edit-close', 'close', 'Close editor');
+    const channel = add(form, 'div', 'ks-channel-row', 'Twitch channel');
+    add(channel, 'strong', 'ks-channel-name', currentChannel);
+    const label = add(form, 'label', null, 'Kick username');
+    const input = add(form, 'input', 'ks-username-input');
+    label.htmlFor = input.id;
+    input.type = 'text';
+    input.maxLength = 30;
+    input.autocomplete = 'off';
+    input.spellcheck = false;
+    input.placeholder = currentChannel;
+    const error = add(form, 'div', 'ks-edit-error');
+    error.setAttribute('role', 'alert');
+    input.setAttribute('aria-describedby', error.id);
+    const actions = add(form, 'div', 'ks-edit-actions');
+    const resetBtn = add(actions, 'button', 'ks-clear-btn', 'Reset to Auto');
+    const saveBtn = add(actions, 'button', 'ks-save-btn', 'Save');
+    (overlayContainer || playerContainer).appendChild(panel);
     updateUiBadge();
 
-    twitchBtnEl.addEventListener('click', () => {
+    function showError(message = '', invalid = false) {
+      error.hidden = !message;
+      error.textContent = message;
+      input.setAttribute('aria-invalid', String(invalid));
+    }
+    showError();
+
+    function dismissOutside(event) {
+      if (!panel.contains(event.target)) closeEditor(false);
+    }
+
+    let confirmationTimer = null;
+    let editSession = 0;
+    actions.setAttribute('aria-live', 'polite');
+
+    function closeEditor(restoreFocus = true) {
+      editSession++;
+      form.hidden = true;
+      if (confirmationTimer !== null) {
+        clearTimeout(confirmationTimer);
+        confirmationTimer = null;
+        saveBtn.textContent = 'Save';
+        resetBtn.textContent = 'Reset to Auto';
+        saveBtn.removeAttribute('data-confirmed');
+        resetBtn.removeAttribute('data-confirmed');
+        saveBtn.disabled = resetBtn.disabled = input.readOnly = false;
+      }
+      editBtn.setAttribute('aria-expanded', 'false');
+      document.removeEventListener('pointerdown', dismissOutside, true);
+      document.removeEventListener('focusin', dismissOutside, true);
+      if (restoreFocus) editBtn.focus();
+      pendingPanelNotice?.();
+    }
+
+    cleanupPanel = () => {
+      removePanelNotice?.();
+      closeEditor(false);
+    };
+
+    switchBtn.addEventListener('click', () => {
+      removePanelNotice?.();
+      closeEditor(false);
       disabledForSession = !disabledForSession;
       if (disabledForSession) {
         destroyKickPlayer();
       } else {
-        // User explicitly re-enabled Kick — reset the retry budget so a
-        // transient HLS error on this attempt still gets one automatic retry,
-        // rather than falling back immediately because a prior failure had
-        // already consumed the single retry allowed per session segment.
         hlsRetryCount = 0;
-        safeReInit();
+        safeReInit('manual');
       }
     });
 
-    editBtnEl.addEventListener('click', async () => {
-      const isHidden = editForm.style.display === 'none';
-      editForm.style.display = isHidden ? 'flex' : 'none';
-      if (isHidden) {
-        const mappings = await loadMappings();
-        usernameInput.value = (currentChannel && mappings[currentChannel]) ? mappings[currentChannel] : '';
-        usernameInput.focus();
-      }
+    editBtn.addEventListener('click', async () => {
+      if (!form.hidden) return closeEditor();
+      removePanelNotice?.();
+      showError();
+      form.hidden = false;
+      editBtn.setAttribute('aria-expanded', 'true');
+      document.addEventListener('pointerdown', dismissOutside, true);
+      document.addEventListener('focusin', dismissOutside, true);
+      input.value = '';
+      input.focus();
+      const mappings = await loadMappings();
+      if (panel !== uiPanel || form.hidden || input.value) return;
+      input.value = mappings[currentChannel] || currentChannel;
+      input.select();
     });
+    closeBtn.addEventListener('click', () => closeEditor());
+    input.addEventListener('input', () => showError());
 
-    async function changeMapping(button, username) {
-      if (!currentChannel || saveBtn.disabled || clearBtn.disabled) return;
-      const panel = uiPanel;
-      const original = button.textContent;
-      saveBtn.disabled = clearBtn.disabled = true;
+    async function changeMapping(reset) {
+      if (panel !== uiPanel || !currentChannel || saveBtn.disabled) return;
+      const username = reset ? null : sanitiseUsername(input.value);
+      if (!reset && !username) {
+        showError('Use 1–30 letters, numbers, dashes or underscores.', true);
+        input.focus();
+        return;
+      }
+      showError();
+      const session = editSession;
+      saveBtn.disabled = resetBtn.disabled = input.readOnly = true;
       try {
-        if (username) await saveMapping(currentChannel, username);
-        else await removeMapping(currentChannel);
+        if (reset) await removeMapping(currentChannel);
+        else await saveMapping(currentChannel, username);
       } catch {
-        button.textContent = 'Failed';
-        setTimeout(() => { button.textContent = original; }, 1500);
+        if (session === editSession) showError('Could not save this change. Check userscript storage and try again.');
         return;
       } finally {
-        saveBtn.disabled = clearBtn.disabled = false;
+        saveBtn.disabled = resetBtn.disabled = input.readOnly = false;
       }
       if (panel !== uiPanel) return;
-      editForm.style.display = 'none';
+      if (!form.hidden && session === editSession) {
+        const button = reset ? resetBtn : saveBtn;
+        button.textContent = reset ? '✓ Reset' : '✓ Saved';
+        button.setAttribute('data-confirmed', 'true');
+        saveBtn.disabled = resetBtn.disabled = input.readOnly = true;
+        confirmationTimer = setTimeout(() => {
+          if (panel === uiPanel) closeEditor(form.contains(document.activeElement));
+        }, 800);
+      }
       if (username) cacheDelete(username);
       hlsRetryCount = 0;
-      await safeReInit();
+      if (reset) safeReInit();
+      else safeReInit('manual');
     }
-
-    saveBtn.addEventListener('click', () => {
-      const clean = sanitiseUsername(usernameInput.value);
-      if (clean) changeMapping(saveBtn, clean);
+    saveBtn.addEventListener('click', () => changeMapping(false));
+    resetBtn.addEventListener('click', () => changeMapping(true));
+    form.addEventListener('keydown', event => {
+      event.stopPropagation();
+      if (event.isComposing) return;
+      if (event.key === 'Escape') {
+        event.preventDefault();
+        closeEditor();
+      }
     });
-    clearBtn.addEventListener('click', () => changeMapping(clearBtn, null));
-
-    let debounceTimer;
-    usernameInput.addEventListener('input', (e) => {
-      clearTimeout(debounceTimer);
-      debounceTimer = setTimeout(() => {
-        const val   = e.target.value;
-        const valid = sanitiseUsername(val);
-        e.target.style.borderBottomColor = val.length === 0 ? 'rgba(255,255,255,0.3)' : valid ? '#53fc18' : '#ff4545';
-      }, 300);
+    input.addEventListener('keydown', event => {
+      if (event.key !== 'Enter' || event.isComposing) return;
+      event.preventDefault();
+      if (!event.repeat) changeMapping(false);
     });
+  }
+
+  let pendingPanelNotice = null;
+
+  function showPanelNotice(type, text) {
+    removePanelNotice?.();
+    const form = document.getElementById('ks-edit-form');
+    if (!form) return;
+    if (!form.hidden) {
+      // A fast response may arrive before the inline confirmation closes.
+      pendingPanelNotice = () => showPanelNotice(type, text);
+      removePanelNotice = () => {
+        pendingPanelNotice = null;
+        removePanelNotice = null;
+      };
+      return;
+    }
+    const host = overlayContainer || getTwitchPlayerContainer();
+    if (!host) return;
+    const notice = document.createElement('div');
+    notice.id = type === 'offline' ? 'ks-offline-badge' : type === 'ended' ? 'ks-ended-toast' : 'ks-playback-error';
+    notice.className = 'ks-notice';
+    const message = document.createElement('span');
+    message.setAttribute('role', 'status');
+    message.textContent = text;
+    notice.appendChild(message);
+    const dismissBtn = document.createElement('button');
+    dismissBtn.type = 'button';
+    dismissBtn.setAttribute('aria-label', 'Dismiss notification');
+    dismissBtn.appendChild(makeIcon('close'));
+    notice.appendChild(dismissBtn);
+    host.appendChild(notice);
+    function dismiss() {
+      clearTimeout(timer);
+      notice.remove();
+      if (removePanelNotice === dismiss) removePanelNotice = null;
+    }
+    const timer = setTimeout(dismiss, type === 'failure' ? 4000 : 3000);
+    removePanelNotice = dismiss;
+    notice.addEventListener('click', dismiss);
   }
 
   function updateUiBadge(state) {
@@ -1688,29 +1990,45 @@
     if (!badge || !label || !button) return;
 
     const checking = state === 'checking';
-    badge.classList.toggle('kick-active', isKickActive);
+    const blocked = state === 'blocked';
+    const recovery = state === 'recovery';
+    badge.classList.toggle('kick-active', isKickActive && !state);
     badge.classList.toggle('ks-checking', checking);
-    label.textContent = checking ? 'CHECKING KICK…' : isKickActive ? 'KICK' : 'TWITCH';
-    badge.title = checking ? 'Checking Kick availability' : isKickActive ? 'Video source: Kick' : 'Video source: Twitch';
+    badge.classList.toggle('ks-blocked', blocked);
+    badge.classList.toggle('ks-recovery', recovery);
+    label.textContent = checking ? 'CHECKING KICK…' : blocked ? 'PLAY KICK' :
+      recovery ? 'RECONNECTING…' : isKickActive ? 'KICK' : 'TWITCH';
+    badge.title = checking ? 'Checking Kick availability' : blocked ? 'Press Play Kick to watch' :
+      recovery ? 'Retrying the Kick stream' : isKickActive ? 'Video source: Kick' : 'Video source: Twitch';
 
-    if (disabledForSession) {
-      button.textContent = 'Use Kick';
-      button.title = 'Check Kick and switch if live';
-    } else {
-      button.textContent = isKickActive || checking ? 'Use Twitch' : 'Stay on Twitch';
-      button.title = 'Keep using Twitch until you change channels or choose Use Kick';
-    }
+    button.textContent = disabledForSession ? 'Use Kick' : (isKickActive || state) ? 'Use Twitch' : 'Stay on Twitch';
+    button.title = disabledForSession ? 'Check Kick and switch if live' :
+      'Keep using Twitch until you change channels or choose Use Kick';
+    button.prepend(makeIcon('swap'));
   }
 
   // Twitch can replace an entire player ancestor after hydration. Watch direct
   // children along this path only, so chat and other subtrees stay out of scope.
-  function watchPanel(playerContainer) {
+  function watchPanel(playerContainer, reason) {
+    // The Twitch container outlives the Kick overlay, including source switches.
+    stopPanelHover?.();
+    const panel = uiPanel;
+    const enter = () => panel.classList.add('ks-hover');
+    const leave = () => panel.classList.remove('ks-visible', 'ks-hover');
+    playerContainer.addEventListener('mouseenter', enter);
+    playerContainer.addEventListener('mouseleave', leave);
+    stopPanelHover = () => {
+      playerContainer.removeEventListener('mouseenter', enter);
+      playerContainer.removeEventListener('mouseleave', leave);
+      if (!playerContainer.contains(panel)) leave();
+    };
     panelObserver?.disconnect();
     panelObserver = new MutationObserver(() => {
       if (!uiPanel || uiPanel.isConnected) return;
       panelObserver.disconnect();
+      const resume = initInProgress ? reason : 'auto';
       destroyKickPlayer();
-      waitForPlayer();
+      waitForPlayer(resume);
     });
     for (let node = playerContainer; node; node = node.parentElement) {
       panelObserver.observe(node, { childList: true });
@@ -1718,34 +2036,14 @@
   }
 
   function destroyUiPanel() {
+    cleanupPanel?.();
+    cleanupPanel = null;
+    stopPanelHover?.();
+    stopPanelHover = null;
     panelObserver?.disconnect();
     panelObserver = null;
     if (uiPanel && uiPanel.parentNode) uiPanel.parentNode.removeChild(uiPanel);
     uiPanel = null;
-  }
-
-  // ─── Offline badge ────────────────────────────────────────────────────────
-  function showOfflineBadge(kickUsername, isMapped) {
-    const playerContainer = getTwitchPlayerContainer();
-    if (!playerContainer) return;
-
-    const existing = document.getElementById('ks-offline-badge');
-    if (existing && existing.parentNode) existing.parentNode.removeChild(existing);
-
-    const label = isMapped
-      ? `Kick: ${kickUsername} is offline — showing Twitch`
-      : `Kick: ${kickUsername} not live — click ✎ above to set a Kick username`;
-
-    const badge = document.createElement('div');
-    badge.id = 'ks-offline-badge';
-    badge.textContent = label;
-
-    const dismiss = () => { if (badge.parentNode) badge.parentNode.removeChild(badge); };
-    badge.addEventListener('click', dismiss, { once: true });
-
-    playerContainer.appendChild(badge);
-
-    setTimeout(dismiss, 6000);
   }
 
   // ─── Periodic live-status check ───────────────────────────────────────────
@@ -1767,9 +2065,8 @@
       }
       if (owner === generation && url === null && isKickActive) {
         console.info('[KickSwap] Kick stream is no longer live — falling back to Twitch.');
-        const playerContainer = getTwitchPlayerContainer();
         destroyKickPlayer();
-        showStreamEndedToast(playerContainer);
+        showPanelNotice('ended', 'Kick stream ended. Back on Twitch.');
       }
     };
     liveCheckTimer = setInterval(check, LIVE_CHECK_INTERVAL_MS);
@@ -1777,21 +2074,24 @@
   }
 
   // ─── Core Init ────────────────────────────────────────────────────────────
-  async function initKickSwap() {
+  async function initKickSwap(reason = 'auto') {
     if (initInProgress || overlayContainer) return;
     const owner = generation;
     initInProgress = true;
     try {
-      await _initKickSwap(owner);
+      await _initKickSwap(owner, reason);
     } catch (error) {
-      if (owner === generation) destroyKickPlayer();
+      if (owner === generation) {
+        if (overlayContainer || reason !== 'auto') playbackFailed("Couldn't load Kick. Using Twitch.");
+        else destroyKickPlayer();
+      }
       console.warn('[KickSwap] Could not start playback.', error?.name);
     } finally {
       if (owner === generation) initInProgress = false;
     }
   }
 
-  async function _initKickSwap(owner) {
+  async function _initKickSwap(owner, reason) {
     const channel = getTwitchChannel();
     if (!channel) return;
     currentChannel = channel;
@@ -1802,9 +2102,9 @@
 
     if (!uiPanel) mountUiPanel(playerContainer);
     else if (uiPanel.parentNode !== playerContainer) playerContainer.appendChild(uiPanel);
-    watchPanel(playerContainer);
+    watchPanel(playerContainer, reason);
     if (disabledForSession) return;
-    document.getElementById('ks-offline-badge')?.remove();
+    removePanelNotice?.();
 
     const mappings = await loadMappings();
     if (owner !== generation || getTwitchChannel() !== channel) return;
@@ -1812,22 +2112,26 @@
     const kickUsername = mappings[channel] || channel;
     currentKickUser = kickUsername;
 
-    updateUiBadge('checking');
+    updateUiBadge(reason === 'retry' ? 'recovery' : 'checking');
 
     const [hlsUrl] = await Promise.all([fetchKickHlsUrl(kickUsername), loadVolumeCached()]);
     if (owner !== generation || getTwitchChannel() !== channel) return;
     if (!playerContainer.isConnected || twitchVideo !== getTwitchVideo()) {
       destroyKickPlayer();
-      waitForPlayer();
+      waitForPlayer(reason);
       return;
     }
 
     if (!hlsUrl) {
       updateUiBadge();
-      if (hlsUrl === undefined) return;
-      const isMapped = !!mappings[channel];
-      console.info('[KickSwap] Kick stream offline. Using Twitch.');
-      showOfflineBadge(kickUsername, isMapped);
+      // A routine miss is normal. Explain only explicit requests and interruptions.
+      if (reason === 'retry') {
+        if (hlsUrl === null) showPanelNotice('ended', 'Kick stream ended. Back on Twitch.');
+        else showPanelNotice('failure', "Couldn't reconnect. Back on Twitch.");
+      } else if (reason === 'manual') {
+        if (hlsUrl === null) showPanelNotice('offline', 'Kick is currently offline.');
+        else showPanelNotice('failure', "Couldn't check Kick. Using Twitch.");
+      }
       return;
     }
 
@@ -1839,9 +2143,9 @@
 
   // ─── Navigation & Lifecycle ───────────────────────────────────────────────
 
-  function safeReInit() {
-    destroyKickPlayer();
-    return initKickSwap();
+  function safeReInit(reason = 'auto') {
+    destroyKickPlayer(reason === 'retry' ? 'recovery' : undefined);
+    return initKickSwap(reason);
   }
 
   // ─── Watchdog ─────────────────────────────────────────────────────────────
@@ -1891,13 +2195,13 @@
   }
 
   // Poll briefly, then observe the narrowest available container on slow loads.
-  function waitForPlayer() {
+  function waitForPlayer(reason = 'auto') {
     const owner = generation;
     const schedule = window.requestIdleCallback
       ? fn => window.requestIdleCallback(fn, { timeout: 200 })
       : fn => setTimeout(fn, 200);
     if (playerObserver) { playerObserver.disconnect(); playerObserver = null; }
-    if (getTwitchVideo()) { initKickSwap(); return; }
+    if (getTwitchVideo()) { initKickSwap(reason); return; }
 
     let attempts = 0;
     const MAX_ATTEMPTS = 25; // ~5 s at 200 ms timeout per attempt
@@ -1905,7 +2209,7 @@
     const poll = () => {
       if (owner !== generation) return;
       if (getTwitchVideo()) {
-        initKickSwap();
+        initKickSwap(reason);
         return;
       }
       if (++attempts < MAX_ATTEMPTS) {
@@ -1925,7 +2229,7 @@
           if (getTwitchVideo()) {
             obs.disconnect();
             playerObserver = null;
-            initKickSwap();
+            initKickSwap(reason);
           }
         });
         playerObserver.observe(narrowRoot, { childList: true, subtree: true });
