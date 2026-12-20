@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Kick on Twitch
 // @namespace    https://github.com/Kinshara/kick-on-twitch
-// @version      3.10.1
+// @version      3.10.2
 // @description  Watch Kick streams inside Twitch - chat, emotes and UI stay intact. Choose video quality and keep your settings across streams. Switches back automatically when a stream ends. Requires Tampermonkey or Violentmonkey.
 // @author       Kinshara
 // @license      MIT
@@ -19,147 +19,69 @@
 // @connect      cdn.kick.com
 // @connect      live-video.net
 // @connect      *.live-video.net
-// @resource     hlsjs  https://cdn.jsdelivr.net/npm/hls.js@1.5.7/dist/hls.min.js#sha256-p4s2A9diQoyrou8hZ05NR/vE50likrKPhFunNyhJNgs=
+// @resource     hlsjs  https://cdn.jsdelivr.net/npm/hls.js@1.7.5/dist/hls.min.js#sha256-maQwL8IULTbCIas0qIoIBO/h9GcLRCDajipxL0932Fo=
 // @run-at       document-idle
 // ==/UserScript==
 
-// SECURITY NOTE (finding F1) — @connect * removed:
-// The original @connect * has been replaced with the explicit entries above.
-// Tampermonkey on Chrome only matches one subdomain level deep for wildcard
-// @connect entries (e.g. @connect *.live-video.net matches foo.live-video.net
-// but NOT foo.bar.live-video.net). AWS IVS uses deeply nested subdomains whose
-// exact hostnames change per-stream, so some users on Tampermonkey/Chrome may
-// see a cross-origin permission popup the first time a new deep subdomain is
-// encountered. This is the correct trade-off: an explicit grant with a
-// browser-native permission prompt is safer than a silent @connect * that grants
-// unrestricted cross-origin access to the entire GM sandbox.
-// If you observe repeated permission prompts, the most pragmatic solution is to
-// switch to Violentmonkey on Firefox, which returns a moz-extension: URL from
-// GM_getResourceURL that Twitch's CSP allows as a <script src>, eliminating the
-// need for inline injection and simplifying the permission model.
-// The meaningful security enforcement layer remains GmLoader's KICK_CDN_HOSTS
-// allowlist, which validates every request URL before it is fetched.
-//
-// SECURITY NOTE (finding F5) — @updateURL / @downloadURL:
-// Updates are now pinned to GitHub Releases (via @updateURL / @downloadURL above)
-// rather than the mutable main-branch Raw URL. This means only deliberately tagged
-// releases are auto-deployed to installed users. To publish an update:
-//   1. Bump @version in the script header.
-//   2. Create a GitHub Release tagged with that version.
-//   3. Attach the script file as kick-on-twitch.user.js in the release assets.
-// Users on older installs pointing at the Raw main URL will not receive automatic
-// updates from the new release URL — they will need to reinstall once.
-
-// NOTE — hls.js is loaded via @resource with an SRI integrity hash, verified
-// by the userscript manager before execution. If the hash check fails the
-// resource will not load. To update hls.js:
-//   1. Pick a release from https://github.com/video-dev/hls.js/releases
-//   2. Download hls.min.js from the release assets
-//   3. Regenerate the hash: openssl dgst -sha256 -binary hls.min.js | openssl base64 -A
-//   4. Update BOTH the version in the @resource URL AND the hash after the '#' — they must match.
-//   5. Bump @version so userscript managers prompt users to update.
-//
-// ── Security trust model ─────────────────────────────────────────────────────
-// This script requires two intentional security trade-offs. Both are documented
-// here so that maintainers and security-conscious users can make informed decisions.
-//
-// TRADE-OFF A — Inline script injection (security finding F2 / F10):
-//   hls.js is injected as an inline <script> (via s.textContent) rather than via
-//   a <script src="blob:…"> because Twitch's Content Security Policy blocks blob:
-//   src attributes on Chrome/Tampermonkey. The inline injection bypasses that CSP
-//   restriction. As a consequence, the injected hls.js code executes inside Twitch's
-//   JavaScript realm (window.Hls is visible to Twitch's own code, and hls.js can
-//   access Twitch's localStorage, cookies, and page globals).
-//
-//   TRUST ANCHOR: The @resource SRI hash is the sole integrity control. The
-//   userscript manager verifies the downloaded hls.js against the hash before
-//   storing it. By the time the blob URL is fetched here, the content has already
-//   been verified. If your manager does not enforce SRI on @resource entries,
-//   or if it is outdated, this trust guarantee is weakened. Keep your userscript
-//   manager updated. Verified to work on Tampermonkey ≥ 4.19 and Violentmonkey ≥ 2.13.
-//
-// TRADE-OFF B — CORS/Origin spoofing (security finding F3):
-//   GmLoader injects `Origin: https://kick.com` on every HLS request to satisfy
-//   Kick's CDN CORS policy. This makes Kick's CDN believe requests originate from
-//   the Kick website. The browser's normal same-origin CORS protection is therefore
-//   absent for HLS traffic. GmLoader compensates by validating every request URL
-//   against KICK_CDN_HOSTS before issuing the GM request — only allowlisted
-//   hostnames are ever fetched, and redirect destinations are re-validated before
-//   success is reported (see onload handler).
-//
-// If Kick adds a new CDN provider, add its apex domain to KICK_CDN_HOSTS below.
-// GmLoader's per-request host check is the meaningful enforcement layer.
-
+// The manager caches hls.js. Verify the exact source before running it in
+// the page, even if the manager ignores the @resource integrity fragment.
+// Keep the @resource version and hash in sync with the constants below.
+// Each release must include kick-on-twitch.user.js for @updateURL to work.
 (function () {
   'use strict';
 
-  // ─── Bootstrap: inject hls.js from verified @resource ────────────────────
-  // Tampermonkey on Chrome returns a blob: URL from GM_getResourceURL, but
-  // Twitch's Content Security Policy blocks <script src="blob:…"> outright,
-  // so the script element never loads and main() is never called.
-  // Violentmonkey on Firefox returns a moz-extension: URL which Twitch's CSP
-  // does allow, so the old src-injection worked there but not on Chrome.
-  //
-  // The fix: fetch the resource as text and inject it as an *inline* <script>.
-  // Inline scripts are evaluated from the page's JS realm (giving hls.js access
-  // to window.Hls) and are not subject to src-based CSP restrictions.
-  //
-  // We use GM_getResourceURL + fetch() as the primary path (works in both
-  // managers). If the blob URL itself is somehow blocked (future CSP tightening
-  // that restricts fetch() to blob: origins), we fall back to GM_xmlhttpRequest
-  // which bypasses CORS/CSP entirely. The SRI hash verification happens inside
-  // the userscript manager before the resource is stored; by the time we fetch
-  // the blob URL the content is already verified.
-  //
-  // SECURITY NOTE: This inline injection executes hls.js in Twitch's page realm.
-  // The SRI hash on @resource is the integrity guarantee. See the trust model
-  // comment block above the IIFE for the full explanation.
-  (function loadHls(cb) {
-    const blobUrl = GM_getResourceURL('hlsjs');
-    if (!blobUrl) {
-      console.error('[KickSwap] hls.js resource not available — check @resource and SRI hash.');
-      return;
-    }
+  const HLS_SHA256 = 'maQwL8IULTbCIas0qIoIBO/h9GcLRCDajipxL0932Fo=';
 
-    function injectInline(src) {
-      const s = document.createElement('script');
-      s.textContent = src;
-      document.head.appendChild(s);
-      cb();
-    }
+  async function readResource(url) {
+    try {
+      const response = await fetch(url);
+      if (response.ok) return await response.text();
+    } catch { /* Some managers require the GM transport for local resources. */ }
 
-    // Primary: fetch the blob/extension URL as text, then inline-inject.
-    fetch(blobUrl)
-      .then(r => {
-        if (!r.ok) throw new Error(`fetch status ${r.status}`);
-        return r.text();
-      })
-      .then(src => injectInline(src))
-      .catch(fetchErr => {
-        // Fallback: use GM_xmlhttpRequest which bypasses all CSP/CORS restrictions.
-        // SECURITY NOTE: blob: URLs accessed via GM_xmlhttpRequest return status 0
-        // (not 200) because they don't go through HTTP — this is expected and safe.
-        // We therefore check for non-empty responseText directly rather than using
-        // an HTTP status range check, which would incorrectly reject a successful
-        // blob response. A network failure also returns status 0 but with empty
-        // responseText, so the `if (resp.responseText)` guard correctly rejects it.
-        console.debug('[KickSwap] fetch() of hls.js resource failed, falling back to GM_xmlhttpRequest.', fetchErr);
-        GM_xmlhttpRequest({
-          method: 'GET',
-          url: blobUrl,
-          onload(resp) {
-            if (resp.responseText) {
-              injectInline(resp.responseText);
-            } else {
-              console.error('[KickSwap] GM_xmlhttpRequest fallback for hls.js also failed — empty response.');
-            }
-          },
-          onerror() { console.error('[KickSwap] Failed to load hls.js via GM_xmlhttpRequest fallback.'); },
-        });
+    return new Promise((resolve, reject) => {
+      GM_xmlhttpRequest({
+        method: 'GET', url, timeout: 8000,
+        onload(response) {
+          // Local blob URLs can return status 0.
+          if (response.status === 0 || response.status === 200) resolve(response.responseText);
+          else reject();
+        },
+        onerror: reject, ontimeout: reject, onabort: reject,
       });
-  })(main);
+    });
+  }
 
-  function main() {
+  async function loadHls() {
+    const url = GM_getResourceURL('hlsjs');
+    if (!url || !['blob:', 'data:', 'moz-extension:', 'chrome-extension:'].includes(new URL(url).protocol)) {
+      throw new Error('Unexpected resource URL');
+    }
+    const source = await readResource(url);
+    if (typeof source !== 'string' || !source) throw new Error('Missing hls.js');
+    const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(source));
+    if (btoa(String.fromCharCode(...new Uint8Array(digest))) !== HLS_SHA256) {
+      throw new Error('Unexpected hls.js digest');
+    }
+
+    // A blob script src can be blocked by Twitch's CSP. Injection still depends
+    // on page policy. Never use an existing global if this script fails to load.
+    const previous = window.Hls;
+    const script = document.createElement('script');
+    script.textContent = source;
+    document.head.appendChild(script);
+    script.remove();
+    if (typeof Hls !== 'function' || Hls === previous || Hls.version !== '1.7.5') {
+      throw new Error('hls.js did not initialise');
+    }
+    return Hls;
+  }
+
+  // Only transport errors can trigger the GM fallback. Never run main twice.
+  loadHls().then(main).catch(() => {
+    console.error('[KickSwap] Startup failed. Check the hls.js resource, integrity hash and browser policy.');
+  });
+
+  function main(Hls) {
 
   // ─── Constants ────────────────────────────────────────────────────────────
   // KICK_API_VERSION: bump here if Kick ships a v2 endpoint.
@@ -170,6 +92,7 @@
   const SESSION_CACHE_MAX = 20;   // max channels to keep in memory cache
   const MAPPINGS_MAX      = 200;  // max entries persisted to GM storage (evicts oldest on overflow)
   const RETRY_DELAY_MS   = 2500;  // pause before re-init after a fatal HLS error
+  const RETRY_RESET_MS   = 30000; // brief playback must not rearm repeated retries
   const LIVE_CHECK_INTERVAL_MS      = 5 * 60 * 1000;  // 5 minutes
   // Minimum gap between visibility-triggered rechecks (prevents API hammering on rapid tab-switching)
   const VISIBILITY_RECHECK_COOLDOWN = 30 * 1000;       // 30 seconds
@@ -250,7 +173,7 @@
   // destroyKickPlayer → safeReInit cycle. A local hasRetried flag was reset to
   // false on every new Hls instantiation, creating an infinite retry loop on
   // Chrome/Tampermonkey where manifestLoadError recurs every attempt.
-  // Reset to 0 only on successful playback or channel navigation.
+  let retryResetTimer = null;
   let hlsRetryCount       = 0;
 
   // ── [P2] Cached player container reference ────────────────────────────────
@@ -271,9 +194,6 @@
   // up to 6 ancestors on every safeReInit() cycle.
   let _theatreWatchTarget = null;
 
-  // ─── In-memory mappings cache (avoids a GM read on every nav) ────────────
-  let mappingsCache     = null;  // null = not yet loaded
-
   // ─── Volume persistence ──────────────────────────────────────────────────
   async function loadVolume() {
     try {
@@ -293,7 +213,7 @@
         volume: typeof p.volume === 'number' ? Math.min(1, Math.max(0, p.volume)) : 1,
         muted:  typeof p.muted  === 'boolean' ? p.muted : false,
       };
-    } catch (e) { console.debug('[KickSwap] loadVolume: corrupt storage value, using defaults', e); return { volume: 1, muted: false }; }
+    } catch { console.debug('[KickSwap] Invalid volume settings, using defaults'); return { volume: 1, muted: false }; }
   }
 
   // Rapid channel changes can share an in-flight settings read.
@@ -374,9 +294,10 @@
   }
 
   function allowedCdnUrl(url) {
+    if (typeof url !== 'string') return null;
     try {
       const parsed = new URL(url);
-      if (parsed.protocol !== 'https:' || parsed.username || parsed.password) return null;
+      if (parsed.protocol !== 'https:' || parsed.port || parsed.username || parsed.password) return null;
       return KICK_CDN_HOSTS.some(h => parsed.hostname === h || parsed.hostname.endsWith('.' + h))
         ? parsed : null;
     } catch { return null; }
@@ -384,20 +305,6 @@
 
   function validateHlsUrl(url) {
     return allowedCdnUrl(url)?.pathname.endsWith('.m3u8') ? url : null;
-  }
-
-  // ── Redact helper (finding F7) ────────────────────────────────────────────
-  // Strips the query string (which may contain signed tokens) from a URL
-  // string before it reaches console output. Returns only origin + pathname.
-  // Called by all GmLoader log sites so token redaction is centralised here
-  // rather than repeated inline at each call site.
-  function redactUrl(url) {
-    try {
-      const p = new URL(url);
-      return p.origin + p.pathname;
-    } catch {
-      return '[invalid URL]';
-    }
   }
 
   function parseKickApiResponse(data) {
@@ -412,19 +319,15 @@
     } catch { return null; }
   }
 
-  function getTwitchChannel() {
-    const match = location.pathname.match(/^\/([a-zA-Z0-9_]{1,25})\/?$/);
-    return match ? match[1].toLowerCase() : null;
-  }
+  // A mini-player can remain mounted on non-channel pages.
+  const NON_CHANNEL_ROUTES = new Set([
+    'directory', 'settings', 'subscriptions', 'inventory', 'downloads',
+    'search', 'videos', 'wallet', 'login', 'signup', 'turbo', 'drops',
+  ]);
 
-  // ── [P9] Stream-page guard ────────────────────────────────────────────────
-  // Returns true only for /:channelname URLs. Prevents waitForPlayer() from
-  // running (and creating a MutationObserver + making a Kick API call) on
-  // browse pages, VODs, clips, and other non-stream Twitch URLs.
-  // hookNavigation() still runs unconditionally to handle SPA navigations
-  // from non-stream pages to stream pages.
-  function isLikelyStreamPage() {
-    return /^\/[a-zA-Z0-9_]{1,25}\/?$/.test(location.pathname);
+  function getTwitchChannel() {
+    const channel = location.pathname.match(/^\/([a-zA-Z0-9_]{1,25})\/?$/)?.[1].toLowerCase();
+    return channel && !NON_CHANNEL_ROUTES.has(channel) ? channel : null;
   }
 
   // ── [P2] Cached player container lookup ───────────────────────────────────
@@ -489,11 +392,11 @@
   }
 
   // ─── Persistent Mapping Store ─────────────────────────────────────────────
-  async function loadMappings() {
-    if (mappingsCache !== null) return mappingsCache;
+  // Read before editing so an older tab does not overwrite another tab's changes.
+  async function loadMappings(forEdit = false) {
     try {
       const raw = await GM_getValue('channelMappings', '{}');
-      if (raw == null) return (mappingsCache = Object.create(null));
+      if (raw == null) throw new Error('Mapping storage unavailable');
       const parsed = JSON.parse(String(raw));
       if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) {
         throw new SyntaxError('channelMappings: unexpected storage shape');
@@ -504,26 +407,19 @@
         const sv = sanitiseUsername(v);
         if (sk && sv) clean[sk] = sv;
       }
-      mappingsCache = clean;
       return clean;
     } catch (error) {
-      if (error instanceof SyntaxError) mappingsCache = Object.create(null);
+      if (forEdit) throw error;
       console.warn('[KickSwap] Unable to read channel mappings. Using auto-match.');
-      return mappingsCache ?? Object.create(null);
+      return Object.create(null);
     }
-  }
-
-  async function editableMappings() {
-    const mappings = await loadMappings();
-    if (!mappingsCache) throw new Error('Mapping storage unavailable');
-    return Object.assign(Object.create(null), mappings);
   }
 
   async function saveMapping(twitchUser, kickUser) {
     const sk = sanitiseUsername(twitchUser);
     const sv = sanitiseUsername(kickUser);
     if (!sk || !sv) return;
-    const mappings = await editableMappings();
+    const mappings = await loadMappings(true);
     mappings[sk] = sv;
     // Evict oldest entries if the store has grown beyond the cap. Object.keys
     // preserves insertion order in V8 (and per spec for string keys), so the
@@ -535,16 +431,14 @@
       for (const k of toRemove) delete mappings[k];
     }
     await GM_setValue('channelMappings', JSON.stringify(mappings));
-    mappingsCache = mappings;
   }
 
   async function removeMapping(twitchUser) {
     const sk = sanitiseUsername(twitchUser);
     if (!sk) return;
-    const mappings = await editableMappings();
+    const mappings = await loadMappings(true);
     delete mappings[sk];
     await GM_setValue('channelMappings', JSON.stringify(mappings));
-    mappingsCache = mappings;
   }
 
   // ─── Kick API ─────────────────────────────────────────────────────────────
@@ -557,15 +451,21 @@
     const cached = !refresh && cacheGet(safe);
     if (cached) return Promise.resolve(cached.hlsUrl);
 
+    const url = KICK_API_BASE + encodeURIComponent(safe);
     return new Promise((resolve) => {
       GM_xmlhttpRequest({
         method:  'GET',
-        url:     KICK_API_BASE + encodeURIComponent(safe),
+        url,
         headers: { 'Accept': 'application/json' },
         timeout: 8000,
         onload(response) {
-          // Respect rate-limiting — back off silently, don't cache
           if (generation !== requestGeneration) return resolve();
+          // Managers may follow redirects before onload. Only trust the requested
+          // channel, including when the response claims it went offline.
+          if (response.finalUrl != null && response.finalUrl !== url) {
+            console.warn('[KickSwap] Ignored redirected channel response.');
+            return resolve();
+          }
           if (response.status !== 200) {
             console.warn('[KickSwap] Kick status unavailable, HTTP', response.status);
             return resolve();
@@ -726,7 +626,8 @@
         this.context = context;
         const stats = this.stats;
         stats.loading.start = performance.now();
-        if (!allowedCdnUrl(url)) {
+        const destination = allowedCdnUrl(url);
+        if (!destination) {
           callbacks.onError({ code: 0, text: 'Blocked CDN URL' }, context, null, stats);
           return;
         }
@@ -752,15 +653,14 @@
             // the allowlist. A 302 from a trusted host to an off-allowlist host
             // would otherwise be silently accepted because the request itself
             // was initiated against an allowlisted URL.
-            const finalUrl = response.finalUrl || url;
+            const finalUrl = response.finalUrl ?? url;
             if (!allowedCdnUrl(finalUrl)) {
               callbacks.onError({ code: 0, text: 'Blocked CDN redirect' }, context, null, stats);
               return;
             }
 
-            if (response.status < 200 || response.status >= 300) {
-              // redactUrl strips query string — no signed tokens in logs (finding F7).
-              console.warn(`[KickSwap] GmLoader: HTTP ${response.status} for ${redactUrl(url)}`);
+            if (!Number.isInteger(response.status) || response.status < 200 || response.status >= 300) {
+              console.warn(`[KickSwap] GmLoader: HTTP ${response.status} for ${destination.origin}`);
               callbacks.onError({ code: response.status, text: response.statusText }, context, null, stats);
               return;
             }
@@ -774,12 +674,11 @@
             // a wrong Content-Type on a segment is harmless to the parser.
             if (!isSegment) {
               const rawCt = response.responseHeaders
-                ? (response.responseHeaders.match(/content-type:\s*([^\r\n;]+)/i) || [])[1]
+                ? (response.responseHeaders.match(/^content-type:[ \t]*([^\r\n;]+)/im) || [])[1]
                 : null;
               const ct = rawCt ? rawCt.trim().toLowerCase() : null;
               if (ct && !HLS_MANIFEST_CONTENT_TYPES.has(ct)) {
-                console.warn(`[KickSwap] GmLoader: unexpected Content-Type for manifest: "${ct}" — blocking.`);
-                callbacks.onError({ code: 0, text: `GmLoader: unexpected manifest Content-Type: ${ct}` }, context, null, stats);
+                callbacks.onError({ code: 0, text: 'Unexpected manifest Content-Type' }, context, null, stats);
                 return;
               }
               // If ct is null (header absent or unparseable), we allow the response
@@ -812,13 +711,13 @@
           onerror: () => {
             if (stats.aborted) return;
             this._gmRequest = null;
-            console.warn('[KickSwap] GM request error for', redactUrl(url));
+            console.warn('[KickSwap] GM request error for', destination.origin);
             callbacks.onError({ code: 0, text: 'GM request error' }, context, null, stats);
           },
           ontimeout: () => {
             if (stats.aborted) return;
             this._gmRequest = null;
-            console.warn('[KickSwap] GmLoader: GM request timeout for', redactUrl(url));
+            console.warn('[KickSwap] GmLoader: GM request timeout for', destination.origin);
             callbacks.onTimeout(stats, context, null);
           },
         });
@@ -845,6 +744,8 @@
   function destroyKickPlayer() {
     generation++;
     initInProgress = false;
+    clearTimeout(retryResetTimer);
+    retryResetTimer = null;
     clearTimeout(retryTimer);
     retryTimer = null;
     document.getElementById('ks-offline-badge')?.remove();
@@ -957,7 +858,11 @@
     addTrackedListener(video, 'playing', () => {
       if (video !== overlayVideo || isKickActive) return;
       isKickActive = true;
-      hlsRetryCount = 0;
+      if (hlsRetryCount > 0) {
+        retryResetTimer = setTimeout(() => {
+          if (overlayVideo === video) hlsRetryCount = 0;
+        }, RETRY_RESET_MS);
+      }
       syncVolUI?.(video.volume, video.muted);
       updateUiBadge();
       autoShowControls();
@@ -1004,6 +909,7 @@
     hlsInstance.on(Hls.Events.ERROR, (_, data) => {
       if (!hlsInstance || !data.fatal || video !== overlayVideo || retryTimer !== null) return;
 
+      clearTimeout(retryResetTimer);
       if (hlsRetryCount < 1) {
         // First fatal error: token may have expired — invalidate the Kick cache
         // entry (using the resolved kick username, not the twitch channel name)
@@ -1846,16 +1752,28 @@
   function startLiveCheck(kickUsername) {
     const owner = generation;
     if (liveCheckTimer) { clearInterval(liveCheckTimer); liveCheckTimer = null; }
-    liveCheckTimer = setInterval(async () => {
-      if (!isKickActive || !kickUsername) return;
-      const url = await fetchKickHlsUrl(kickUsername, true);
+    let pending = false;
+    const check = async () => {
+      if (pending || !isKickActive || !kickUsername || owner !== generation) return;
+      pending = true;
+      let url;
+      try {
+        url = await fetchKickHlsUrl(kickUsername, true);
+      } catch {
+        console.warn('[KickSwap] Live status check failed.');
+        return;
+      } finally {
+        pending = false;
+      }
       if (owner === generation && url === null && isKickActive) {
-        console.info('[KickSwap] Periodic check: Kick stream is no longer live — falling back to Twitch.');
+        console.info('[KickSwap] Kick stream is no longer live — falling back to Twitch.');
         const playerContainer = getTwitchPlayerContainer();
         destroyKickPlayer();
         showStreamEndedToast(playerContainer);
       }
-    }, LIVE_CHECK_INTERVAL_MS);
+    };
+    liveCheckTimer = setInterval(check, LIVE_CHECK_INTERVAL_MS);
+    addTrackedListener(overlayVideo, 'ended', check);
   }
 
   // ─── Core Init ────────────────────────────────────────────────────────────
@@ -1908,9 +1826,7 @@
       updateUiBadge();
       if (hlsUrl === undefined) return;
       const isMapped = !!mappings[channel];
-      console.info(
-        `[KickSwap] No live Kick stream for "${kickUsername}"${isMapped ? '' : ' (auto-match — set a mapping if the usernames differ)'}. Using Twitch.`
-      );
+      console.info('[KickSwap] Kick stream offline. Using Twitch.');
       showOfflineBadge(kickUsername, isMapped);
       return;
     }
@@ -2123,10 +2039,10 @@
   // pages (browse → channel) are detected. waitForPlayer() is skipped for
   // non-stream URLs (VODs, clips, directory) to avoid creating a MutationObserver
   // and making a spurious Kick API call on pages where the script has nothing
-  // to do. isLikelyStreamPage() reuses the same regex as getTwitchChannel().
+  // to do.
   function bootstrap() {
     hookNavigation();
-    if (isLikelyStreamPage()) waitForPlayer();
+    if (getTwitchChannel()) waitForPlayer();
   }
 
   if (document.readyState === 'loading') {
@@ -2135,6 +2051,6 @@
     bootstrap();
   }
 
-  } // end main()
+  } // end main
 
 })();

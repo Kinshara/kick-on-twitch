@@ -15,10 +15,10 @@ A clear description of what is happening and what you expected to happen.
 2. ...
 
 **Console output**
-Open the browser console (F12) and paste any `[KickSwap]` log lines here.
+Share only relevant `[KickSwap]` messages. Remove playback URLs, tokens, cookies, headers and personal information from logs and screenshots. For security issues, use [private reporting](https://github.com/Kinshara/kick-on-twitch/security/advisories/new).
 
 **Stream source**
-What does the badge in the top-left of the player show — **KICK** (green), **TWITCH** (grey), or **KICK…** (pulsing, still checking)?
+What does the badge in the top-left of the player show — **KICK** (green), **TWITCH** (purple), or **CHECKING KICK…** (grey)?
 
 **Environment**
 - Browser and version:

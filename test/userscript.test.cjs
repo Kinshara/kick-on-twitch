@@ -3,6 +3,10 @@ const assert = require('node:assert/strict');
 const vm = require('node:vm');
 const fs = require('node:fs');
 const source = fs.readFileSync('kick-on-twitch.user.js', 'utf8');
+const [, version, pin] = source.match(/hls\.js@([\d.]+)\/dist\/hls\.min\.js#sha256-(\S+)/);
+const fixture = '/* fixture library */';
+const fixtureHash = require('node:crypto').createHash('sha256').update(fixture).digest('base64');
+const testSource = source.replaceAll(pin, fixtureHash);
 const tick = () => new Promise(resolve => setImmediate(resolve));
 const live = { is_live: true, playback_url: 'https://a.live-video.net/live.m3u8' };
 
@@ -52,7 +56,7 @@ class Element extends EventTarget {
   canPlayType() { return 'maybe'; }
 }
 
-async function browser(storage = {}, allowPlayback) {
+async function browser(storage = {}, allowPlayback, resource = {}) {
   const document = new Element();
   document.root = true;
   let player = document.appendChild(new Element());
@@ -64,6 +68,7 @@ async function browser(storage = {}, allowPlayback) {
     head: document.appendChild(new Element()),
     createElement: tag => {
       const element = new Element();
+      element.tagName = tag;
       if (tag === 'video') element.allowPlayback = allowPlayback;
       return element;
     },
@@ -92,6 +97,7 @@ async function browser(storage = {}, allowPlayback) {
     await tick();
   }
   class Hls {
+    static version = version;
     static DefaultConfig = { loader: class {
       stats = { loading: {} };
       destroy() {}
@@ -110,17 +116,35 @@ async function browser(storage = {}, allowPlayback) {
     attachMedia() { this.manifest('manifest', { levels: this.levels }); }
     destroy() {}
   }
-  vm.runInNewContext(source, {
-    document, location, history, window: new EventTarget(), Hls, URL, performance,
+  let injections = 0;
+  const append = document.head.appendChild.bind(document.head);
+  document.head.appendChild = node => {
+    if (node.tagName === 'script') injections++;
+    return append(node);
+  };
+  const warnings = [];
+  let started;
+  const ready = new Promise(resolve => { started = resolve; });
+  vm.runInNewContext(testSource, {
+    document, location, history, window: new EventTarget(), Hls, URL, performance, btoa, TextEncoder,
+    crypto: globalThis.crypto,
+    console: { warn: (...args) => warnings.push(args.join(' ')), error: started, info() {}, debug() {} },
     getComputedStyle: () => ({}), ResizeObserver: Observer, MutationObserver: Observer,
-    GM_getResourceURL: () => 'blob:test', fetch: async () => ({ ok: true, text: () => '' }),
-    GM_xmlhttpRequest: req => { requests.push(req); return { abort() {} }; },
+    GM_getResourceURL: () => resource.url || 'blob:test',
+    fetch: async () => ({ ok: !resource.fallback, text: () => resource.source ?? fixture }),
+    GM_xmlhttpRequest: req => {
+      if (req.url === 'blob:test') return req.onload(resource.fallback);
+      requests.push(req);
+      started();
+      return { abort() {} };
+    },
     GM_getValue: (key, fallback) => storage[key] ?? fallback,
     GM_setValue: (key, value) => { storage[key] = value; },
     setTimeout(fn, delay) { timers.set(fn, delay); return fn; },
     clearTimeout: fn => timers.delete(fn),
     setInterval(fn) { Hls.poll = fn; return fn; }, clearInterval() {},
   });
+  await ready;
   await tick();
   async function reply(data, status = 200) {
     requests.shift().onload({ status, responseText: JSON.stringify(data) });
@@ -131,8 +155,24 @@ async function browser(storage = {}, allowPlayback) {
     history.pushState();
     await tick();
   }
-  return { get, requests, reply, go, video, Hls, timers, storage, replacePlayer };
+  return { get, requests, reply, go, video, Hls, timers, storage, replacePlayer, warnings, injections };
 }
+
+test('hls.js must match the integrity pin before either transport can inject it', async () => {
+  assert.ok(source.includes("const HLS_SHA256 = '" + pin + "'"));
+  for (const resource of [
+    { source: 'changed' },
+    { url: 'https://example.invalid/resource.js' },
+    { fallback: { status: 200, responseText: 'changed' } },
+    { fallback: { status: 500, responseText: fixture } },
+  ]) {
+    const page = await browser({}, undefined, resource);
+    assert.equal(page.injections, 0);
+    assert.equal(page.requests.length, 0);
+  }
+  const page = await browser({}, undefined, { fallback: { status: 0, responseText: fixture } });
+  assert.equal(page.injections, 1);
+});
 
 function level(height, frameRate = 30) {
   return { height, frameRate, attrs: { 'FRAME-RATE': String(frameRate) } };
@@ -303,6 +343,32 @@ test('navigation starts a new lookup immediately and ignores late results', asyn
   assert.ok(get('edit-btn'));
 });
 
+test('non-channel routes with a mini-player never trigger Kick lookups', async () => {
+  const { go, requests, reply, get } = await browser();
+  await reply(live);
+  for (const route of ['directory', 'settings/', 'subscriptions', 'videos/123', 'search']) {
+    await go(route);
+    assert.equal(requests.length, 0);
+    assert.ok(!get('overlay-video'));
+  }
+  await go('directory_streamer');
+  assert.match(requests[0].url, /channels\/directory_streamer$/);
+});
+
+test('a redirected channel lookup cannot start or stop playback', async () => {
+  const { requests, get, go, reply, Hls } = await browser();
+  const finalUrl = 'https://kick.com/api/v1/channels/other';
+  requests.shift().onload({ status: 200, finalUrl, responseText: JSON.stringify(live) });
+  await tick();
+  assert.ok(!get('overlay-video'));
+  await go('two');
+  await reply(live);
+  const poll = Hls.poll();
+  requests.shift().onload({ status: 200, finalUrl, responseText: '{"is_live":false}' });
+  await poll;
+  assert.ok(get('overlay-video'));
+});
+
 test('switching off during startup cancels mounting', async () => {
   const { get, reply } = await browser();
   get('twitch-btn').click();
@@ -341,6 +407,38 @@ test('old channel poll cannot end a new stream', async () => {
   old.onload({ status: 200, responseText: '{"is_live":false}' });
   await pending;
   assert.ok(get('overlay-video'));
+});
+
+test('media end immediately checks status without overlapping a live poll', async () => {
+  const { get, requests, Hls, reply } = await browser();
+  await reply(live);
+  get('overlay-video').dispatchEvent(new Event('ended'));
+  assert.equal(requests.length, 1);
+  await Hls.poll();
+  assert.equal(requests.length, 1);
+  await reply({ is_live: false });
+  assert.ok(!get('overlay-video'));
+  assert.ok(get('ended-toast'));
+});
+
+test('a brief restart cannot cause unlimited retries, but later failures get a new retry', async () => {
+  for (const stable of [false, true]) {
+    const { Hls, reply, timers, get } = await browser();
+    const timer = delay => [...timers].find(([fn, ms]) =>
+      ms === delay && (delay !== 2500 || fn.name === 'safeReInit'))?.[0];
+    await reply(live);
+    Hls.instance.error(null, { fatal: true });
+    const retry = timer(2500)();
+    await tick();
+    await reply(live);
+    await retry;
+    assert.ok(get('overlay-video'));
+    if (stable) timer(30000)();
+    Hls.instance.error(null, { fatal: true });
+    assert.equal(!!timer(2500), stable);
+    assert.equal(!!get('overlay-video'), stable);
+    if (!stable) assert.ok(!timer(30000));
+  }
 });
 
 test('unmuting after dragging to zero restores and saves the last audible volume', async () => {
@@ -405,6 +503,42 @@ test('saving an offline mapping loads the new user and Auto restores the channel
   await tick();
   assert.equal(storage.channelMappings, '{}');
   assert.match(requests[0].url, /channels\/one$/);
+});
+
+test('edits from a second tab preserve other mappings and refuse unreadable storage', async () => {
+  const storage = {};
+  const first = await browser(storage);
+  const second = await browser(storage);
+  await first.reply({ is_live: false });
+  await second.reply({ is_live: false });
+  await second.go('two');
+  await second.reply({ is_live: false });
+  for (const [page, name] of [[first, 'alpha'], [second, 'beta']]) {
+    page.get('username-input').value = name;
+    page.get('save-btn').click();
+    await tick();
+  }
+  assert.deepEqual(JSON.parse(storage.channelMappings), { one: 'alpha', two: 'beta' });
+  storage.channelMappings = 'bad JSON';
+  first.get('clear-btn').click();
+  await tick();
+  assert.equal(storage.channelMappings, 'bad JSON');
+  assert.equal(first.get('clear-btn').textContent, 'Failed');
+});
+
+test('CDN error logs omit path and query tokens, and reject nonstandard ports', async () => {
+  const { Hls, requests, reply, warnings } = await browser();
+  await reply(live);
+  let errors = 0;
+  const callbacks = { onError() { errors++; }, onSuccess: assert.fail };
+  const url = 'https://cdn.kick.com/private-token/index.m3u8?sig=sensitive';
+  new Hls.Loader().load({ url }, {}, callbacks);
+  requests.shift().onload({ status: 403 });
+  assert.match(warnings.join(' '), /HTTP 403/);
+  assert.doesNotMatch(warnings.join(' '), /private-token|sensitive/);
+  new Hls.Loader().load({ url: 'https://cdn.kick.com:8443/playlist.m3u8' }, {}, callbacks);
+  assert.equal(requests.length, 0);
+  assert.equal(errors, 2);
 });
 
 test('native playback uses saved settings and restores Twitch on media error', async () => {

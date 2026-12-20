@@ -64,7 +64,9 @@ To remove a mapping and go back to auto-matching, open the same form and click *
 
 The script calls the Kick public API to check whether the channel is live and retrieve the HLS stream URL. It then mounts a `<video>` overlay on top of the Twitch player and feeds the HLS stream through [hls.js](https://github.com/video-dev/hls.js), loaded from a CDN with an SRI integrity hash. The Twitch video element is hidden but kept in the DOM so Twitch's React app does not break.
 
-The hls.js loader uses `GM_xmlhttpRequest` for CDN requests. It checks the initial HTTPS URL against the Kick and AWS IVS allowlist and validates the final URL reported by the userscript manager before accepting data. That final check happens after redirects. With native HLS playback, the browser handles playlist and segment requests directly.
+The script checks the SHA-256 digest of hls.js before running it in the Twitch page. If verification fails, Twitch stays available. Channel lookups send the matched username to Kick, including when the channel turns out to be offline.
+
+The hls.js loader uses `GM_xmlhttpRequest` for CDN requests. It checks the initial HTTPS URL against the Kick and AWS IVS allowlist and validates the final URL reported by the userscript manager before accepting data. Channel lookups reject responses redirected away from the requested endpoint. These final checks happen after redirects. With native HLS playback, the browser handles playlist and segment requests directly.
 
 During playback the script checks Kick every five minutes. An offline response switches back to Twitch. Timeouts, HTTP errors and unrecognized responses leave a working stream alone. Fatal hls.js errors have a separate retry path.
 
