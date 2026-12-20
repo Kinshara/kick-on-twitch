@@ -37,7 +37,8 @@ Navigate to any channel on Twitch. The script checks Kick automatically:
 
 - If the streamer is live on Kick under the same username, playback starts automatically using your saved volume and mute settings. If the browser blocks audio, the video starts muted without changing your saved preference. A play prompt appears only when the browser also blocks muted autoplay.
 - If the Kick username differs from Twitch, hover over the player and click the **✎** button to set it
-- A badge in the top-left of the player shows **KICK** (green) or **TWITCH** (grey) so you always know which stream is playing
+- The top-left badge shows **TWITCH** in purple or **KICK** in green. A grey **CHECKING KICK…** means the script is checking availability or waiting for playback.
+- If Twitch is already playing, choose **Stay on Twitch** to prevent automatic switching on this channel until you choose **Use Kick** or change channels.
 - Click **Use Twitch** to restore the previous Twitch playback and mute state. Hover again and click **Use Kick** to switch back. Changing channels clears this override.
 
 ### Choosing video quality

@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Kick on Twitch
 // @namespace    https://github.com/Kinshara/kick-on-twitch
-// @version      3.10.0
+// @version      3.10.1
 // @description  Watch Kick streams inside Twitch - chat, emotes and UI stay intact. Choose video quality and keep your settings across streams. Switches back automatically when a stream ends. Requires Tampermonkey or Violentmonkey.
 // @author       Kinshara
 // @license      MIT
@@ -1407,29 +1407,27 @@
         #ks-badge {
           display: flex;
           align-items: center;
-          gap: 5px;
-          background: rgba(0,0,0,0.72);
-          border: 1px solid rgba(255,255,255,0.12);
+          gap: 6px;
+          background: rgba(14, 12, 19, 0.94);
+          border: 1px solid #b78aff80;
           border-radius: 4px;
           padding: 3px 8px;
-          font-size: 10px;
+          font-size: 11px;
           font-weight: 700;
-          letter-spacing: 0.08em;
-          color: #aaa;
+          letter-spacing: 0.06em;
+          color: #c79aff;
           user-select: none;
-          transition: color 0.3s;
         }
         #ks-badge-dot {
-          width: 6px; height: 6px;
+          width: 7px;
+          height: 7px;
           border-radius: 50%;
-          background: #555;
-          display: inline-block;
-          transition: background 0.3s;
+          background: currentColor;
+          box-shadow: 0 0 6px currentColor;
         }
-        #ks-badge.kick-active #ks-badge-dot   { background: #53fc18; }
-        #ks-badge.kick-active #ks-badge-label { color: #53fc18; }
-        #ks-badge.ks-checking #ks-badge-dot   { background: #aaa; animation: ks-pulse 1s ease-in-out infinite; }
-        #ks-badge.ks-checking #ks-badge-label { color: #aaa; }
+        #ks-badge.kick-active { color: #53fc18; border-color: #53fc1880; }
+        #ks-badge.ks-checking { color: #ddd; border-color: #ffffff40; }
+        #ks-badge.ks-checking #ks-badge-dot { animation: ks-pulse 1s ease-in-out infinite; }
         @keyframes ks-pulse { 0%,100% { opacity: 1; } 50% { opacity: 0.35; } }
         #ks-edit-btn {
           background: rgba(0,0,0,0.72);
@@ -1444,19 +1442,18 @@
         }
         #ks-edit-btn:hover { color: #fff; border-color: rgba(255,255,255,0.35); }
         #ks-twitch-btn {
-          background: rgba(0,0,0,0.72);
-          border: 1px solid rgba(255,255,255,0.12);
+          background: rgba(14, 12, 19, 0.88);
+          border: 1px solid #ffffff40;
           border-radius: 4px;
-          color: #aaa;
-          font-size: 10px;
+          color: #eee;
+          font-size: 11px;
           font-weight: 600;
           padding: 2px 7px;
           cursor: pointer;
           user-select: none;
           transition: color 0.2s, border-color 0.2s, background 0.2s;
         }
-        #ks-twitch-btn:hover { color: #fff; border-color: rgba(255,255,255,0.35); }
-        #ks-twitch-btn.ks-disabled-session { color: #fc5353; border-color: rgba(252,83,83,0.4); }
+        #ks-twitch-btn:hover, #ks-twitch-btn:focus-visible { color: #fff; border-color: #fff; }
         #ks-edit-form {
           display: flex;
           align-items: center;
@@ -1661,19 +1658,17 @@
 
     const badge = document.createElement('div');
     badge.id = 'ks-badge';
+    badge.setAttribute('role', 'status');
     const badgeDot = document.createElement('span');
     badgeDot.id = 'ks-badge-dot';
     const badgeLabel = document.createElement('span');
     badgeLabel.id = 'ks-badge-label';
-    badgeLabel.textContent = 'TWITCH';
     badge.appendChild(badgeDot);
     badge.appendChild(badgeLabel);
 
     const twitchBtnEl = document.createElement('button');
     twitchBtnEl.type  = 'button';
     twitchBtnEl.id    = 'ks-twitch-btn';
-    twitchBtnEl.title = 'Temporarily use Twitch for this session (does not remove your mapping)';
-    twitchBtnEl.textContent = 'Use Twitch';
 
     const editBtnEl = document.createElement('button');
     editBtnEl.type  = 'button';
@@ -1715,14 +1710,10 @@
 
     const panelParent = overlayContainer || playerContainer;
     panelParent.appendChild(uiPanel);
+    updateUiBadge();
 
     twitchBtnEl.addEventListener('click', () => {
       disabledForSession = !disabledForSession;
-      twitchBtnEl.textContent = disabledForSession ? 'Use Kick' : 'Use Twitch';
-      twitchBtnEl.title       = disabledForSession
-        ? 'Switch back to Kick stream'
-        : 'Temporarily use Twitch for this session (does not remove your mapping)';
-      twitchBtnEl.classList.toggle('ks-disabled-session', disabledForSession);
       if (disabledForSession) {
         destroyKickPlayer();
       } else {
@@ -1787,16 +1778,21 @@
   function updateUiBadge(state) {
     const badge = document.getElementById('ks-badge');
     const label = document.getElementById('ks-badge-label');
-    if (!badge || !label) return;
-    badge.classList.remove('kick-active', 'ks-checking');
-    if (state === 'checking') {
-      badge.classList.add('ks-checking');
-      label.textContent = 'KICK…';
-    } else if (isKickActive) {
-      badge.classList.add('kick-active');
-      label.textContent = 'KICK';
+    const button = document.getElementById('ks-twitch-btn');
+    if (!badge || !label || !button) return;
+
+    const checking = state === 'checking';
+    badge.classList.toggle('kick-active', isKickActive);
+    badge.classList.toggle('ks-checking', checking);
+    label.textContent = checking ? 'CHECKING KICK…' : isKickActive ? 'KICK' : 'TWITCH';
+    badge.title = checking ? 'Checking Kick availability' : isKickActive ? 'Video source: Kick' : 'Video source: Twitch';
+
+    if (disabledForSession) {
+      button.textContent = 'Use Kick';
+      button.title = 'Check Kick and switch if live';
     } else {
-      label.textContent = 'TWITCH';
+      button.textContent = isKickActive || checking ? 'Use Twitch' : 'Stay on Twitch';
+      button.title = 'Keep using Twitch until you change channels or choose Use Kick';
     }
   }
 

@@ -9,7 +9,13 @@ const live = { is_live: true, playback_url: 'https://a.live-video.net/live.m3u8'
 class Element extends EventTarget {
   children = [];
   style = {};
-  classList = { add() {}, remove() {}, toggle() {} };
+  classList = {
+    values: new Set(),
+    add(...names) { names.forEach(name => this.values.add(name)); },
+    remove(...names) { names.forEach(name => this.values.delete(name)); },
+    toggle(name, enabled) { if (enabled) this.add(name); else this.remove(name); },
+    contains(name) { return this.values.has(name); },
+  };
   get isConnected() { return this.root || !!this.parentNode?.isConnected; }
   get parentElement() { return this.parentNode; }
   get firstChild() { return this.children[0]; }
@@ -250,6 +256,27 @@ test('player replacement restores controls and preserves the session override', 
   await replacePlayer();
   assert.equal(get('twitch-btn').textContent, 'Use Kick');
   assert.equal(requests.length, 0);
+});
+
+test('source badge and action distinguish checking, offline, and manual switching', async () => {
+  const { get, reply } = await browser();
+  const check = (label, action) => {
+    assert.equal(get('badge-label').textContent, label);
+    assert.equal(get('badge').classList.contains('kick-active'), label === 'KICK');
+    assert.equal(get('badge').classList.contains('ks-checking'), label === 'CHECKING KICK…');
+    assert.equal(get('twitch-btn').textContent, action);
+  };
+  check('CHECKING KICK…', 'Use Twitch');
+  await reply({ is_live: false });
+  check('TWITCH', 'Stay on Twitch');
+  get('twitch-btn').click();
+  check('TWITCH', 'Use Kick');
+  get('twitch-btn').click();
+  await tick();
+  await reply(live);
+  check('KICK', 'Use Twitch');
+  get('twitch-btn').click();
+  check('TWITCH', 'Use Kick');
 });
 
 test('switching to Twitch preserves the panel, paused state and mute', async () => {
