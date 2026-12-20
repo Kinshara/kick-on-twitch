@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         Kick on Twitch
 // @namespace    https://github.com/Kinshara/kick-on-twitch
-// @version      3.9.7
-// @description  Watch Kick streams inside Twitch - chat, emotes and UI stay intact. Auto-matches channels, persists your settings, and switches back automatically when a stream ends. Requires Tampermonkey or Violentmonkey.
+// @version      3.10.0
+// @description  Watch Kick streams inside Twitch - chat, emotes and UI stay intact. Choose video quality and keep your settings across streams. Switches back automatically when a stream ends. Requires Tampermonkey or Violentmonkey.
 // @author       Kinshara
 // @license      MIT
 // @homepageURL  https://github.com/Kinshara/kick-on-twitch
@@ -181,7 +181,7 @@
     maxMaxBufferLength:      60,
     enableWorker:            true,
     lowLatencyMode:          false, // must be off — conflicts with manual level locking
-    startLevel:              -1,    // let hls.js pick on first load, we lock after
+    startLevel:              -1,    // Auto uses hls.js bandwidth estimates
     abrEwmaDefaultEstimate:  8000000, // bias initial ABR toward high quality (8 mbps)
   };
 
@@ -594,66 +594,103 @@
     });
   }
 
-  // ─── Quality helpers ──────────────────────────────────────────────────────
-
-  /**
-   * Pick the best quality level index.
-   * Priority: 1080p60 → 1080p (any fps) → 720p60 → highest available.
-   * Does NOT set currentLevel here to avoid a mid-stream buffer flush.
-   * Applied via nextLevel after the second fragment loads.
-   */
-  function getBestQualityIdx(levels) {
-    if (!levels || levels.length === 0) return -1;
-
-    const fps = (l) => {
-      const raw = l.attrs && l.attrs['FRAME-RATE'];
-      return raw ? Math.round(parseFloat(raw)) : 0;
-    };
-
-    // 1. 1080p60
-    const idx1080p60 = levels.findIndex(l => l.height === 1080 && fps(l) >= 60);
-    if (idx1080p60 !== -1) return idx1080p60;
-
-    // 2. 1080p (any fps)
-    const idx1080 = levels.findIndex(l => l.height === 1080);
-    if (idx1080 !== -1) return idx1080;
-
-    // 3. 720p60
-    const idx720p60  = levels.findIndex(l => l.height === 720 && fps(l) >= 60);
-    if (idx720p60  !== -1) return idx720p60;
-
-    // 4. Highest available by height, then by fps on tie
-    let best = 0;
-    levels.forEach((l, i) => {
-      const bh = levels[best].height || 0;
-      const lh = l.height || 0;
-      if (lh > bh || (lh === bh && fps(l) > fps(levels[best]))) best = i;
-    });
-    return best;
+  // ─── Video quality ────────────────────────────────────────────────────────
+  // HLS indices vary between manifests. Store resolution and frame rate instead.
+  function qualityVariant(level, index) {
+    if (!level || !Number.isInteger(level.height) || level.height <= 0) return null;
+    const height = level.height;
+    const rate = Number(level.frameRate || level.attrs?.['FRAME-RATE']);
+    const fps = Number.isFinite(rate) && rate > 0 ? Math.round(rate) : 0;
+    const key = `${height}p${fps}`;
+    return { key, index, height, fps, bitrate: level.bitrate || 0, label: `${height}p${fps || ''}` };
   }
 
-  /**
-   * Lock quality after the second fragment has loaded and playback is stable.
-   * Using FRAG_LOADED (not MANIFEST_PARSED) avoids the buffer flush that
-   * would briefly pause the stream.
-   */
-  function hookQualityLock() {
-    if (!hlsInstance) return;
-    let fragCount = 0;
-    const onFragLoaded = () => {
-      fragCount++;
-      if (fragCount < 2) return;
-      if (!hlsInstance) return;
-      hlsInstance.off(Hls.Events.FRAG_LOADED, onFragLoaded);
-      const idx = getBestQualityIdx(hlsInstance.levels);
-      if (idx !== -1 && hlsInstance.currentLevel !== idx) {
-        hlsInstance.nextLevel = idx;
-        const l = hlsInstance.levels[idx];
-        const fpsLabel = l.attrs?.['FRAME-RATE'] ? `@${Math.round(parseFloat(l.attrs['FRAME-RATE']))}fps` : '';
-        console.info(`[KickSwap] Quality locked to ${l?.height}p${fpsLabel}`);
+  function qualityVariants(levels) {
+    const variants = new Map();
+    levels.forEach((level, index) => {
+      const variant = qualityVariant(level, index);
+      if (!variant) return;
+      const previous = variants.get(variant.key);
+      if (!previous || variant.bitrate > previous.bitrate) variants.set(variant.key, variant);
+    });
+    return [...variants.values()].sort((a, b) => b.height - a.height || b.fps - a.fps);
+  }
+
+  function preferredVariant(variants, preference) {
+    const match = /^(\d{1,5})p(\d{1,3})$/.exec(preference);
+    if (!match) return variants[0];
+    const height = Number(match[1]);
+    const fps = Number(match[2]);
+    // Prefer the same resolution, then step down. A stream may only offer
+    // higher resolutions, in which case use its lowest available quality.
+    return variants.find(v => v.height === height && (!fps || v.fps <= fps))
+      || variants.find(v => v.height < height)
+      || variants[variants.length - 1];
+  }
+
+  function bindQualitySelector(hls, select) {
+    let preference = 'best';
+    try {
+      const stored = GM_getValue('ksQuality', 'best');
+      if (stored === 'auto' || (typeof stored === 'string' && /^[1-9]\d{0,4}p\d{1,3}$/.test(stored))) {
+        preference = stored;
       }
+    } catch { console.warn('[KickSwap] Could not read quality preference.'); }
+
+    let variants;
+    const options = new Map();
+    const addOption = (key, label) => {
+      const option = document.createElement('option');
+      option.value = key;
+      option.textContent = label;
+      options.set(key, { option, label });
+      select.appendChild(option);
     };
-    hlsInstance.on(Hls.Events.FRAG_LOADED, onFragLoaded);
+
+    function showPlaying(index) {
+      if (hls !== hlsInstance) return;
+      const playing = qualityVariant(hls.levels[index], index)?.label;
+      for (const [key, { option, label }] of options) {
+        const show = key === select.value && playing && label !== playing;
+        option.textContent = show ? `${label} (${playing})` : label;
+      }
+    }
+
+    function applyPreference() {
+      const target = preferredVariant(variants, preference);
+      const automatic = preference === 'auto';
+      select.value = options.has(preference) ? preference : target.key;
+      select.title = options.has(preference)
+        ? 'Video quality'
+        : `Video quality · ${preference} unavailable, using ${target.label}`;
+      // Switching nextLevel keeps the current fragment playing. -1 restores ABR.
+      hls.nextLevel = automatic ? -1 : target.index;
+      showPlaying(hls.currentLevel);
+    }
+
+    function refresh() {
+      if (hls !== hlsInstance) return;
+      variants = qualityVariants(hls.levels || []);
+      select.hidden = variants.length < 2;
+      options.clear();
+      while (select.firstChild) select.removeChild(select.firstChild);
+      if (!variants.length) return;
+      addOption('best', 'Best Available');
+      addOption('auto', 'Auto');
+      for (const variant of variants) addOption(variant.key, variant.label);
+      applyPreference();
+    }
+
+    addTrackedListener(select, 'change', () => {
+      if (hls !== hlsInstance || !options.has(select.value)) return;
+      preference = select.value;
+      applyPreference();
+      try { GM_setValue('ksQuality', preference); }
+      catch { console.warn('[KickSwap] Could not persist quality preference.'); }
+    });
+    hls.on(Hls.Events.LEVEL_SWITCHED, (_, data) => showPlaying(data.level));
+    hls.on(Hls.Events.LEVELS_UPDATED, refresh);
+    refresh();
   }
 
   // ─── hls.js Custom Loader (CORS bypass) ───────────────────────────────────
@@ -892,7 +929,7 @@
     }, 4000);
   }
 
-  function startHlsPlayback(hlsUrl) {
+  function startHlsPlayback(hlsUrl, quality) {
     if (!overlayVideo) return;
     const video = overlayVideo;
     const removeClickPrompt = () => {
@@ -960,7 +997,7 @@
     hlsInstance = new Hls({ ...HLS_CONFIG, loader: GmLoader });
     hlsInstance.on(Hls.Events.MANIFEST_PARSED, () => {
       if (video !== overlayVideo) return;
-      hookQualityLock();
+      bindQualitySelector(hlsInstance, quality);
       doPlay();
     });
 
@@ -1023,7 +1060,7 @@
   /**
    * Build the control bar.
    * Layout:  LEFT: [Play/Pause] [Mute] [Vol slider] [Go Live] [LIVE badge]
-   *          RIGHT: [Fullscreen]
+   *          RIGHT: [Quality] [Fullscreen]
    */
   function buildControlBar() {
     const bar = document.createElement('div');
@@ -1073,21 +1110,29 @@
 
     addTrackedListener(overlayVideo, 'volumechange', updateVolUI);
 
-    muteBtn.addEventListener('click', () => {
+    function toggleMute() {
       if (!overlayVideo) return;
-      overlayVideo.muted = !overlayVideo.muted;
+      // Older installs may have saved zero as the volume itself.
+      if (overlayVideo.volume === 0) {
+        overlayVideo.volume = 0.5;
+        overlayVideo.muted = false;
+      } else {
+        overlayVideo.muted = !overlayVideo.muted;
+      }
       saveVolume(overlayVideo.volume, overlayVideo.muted);
       updateVolUI();
-    });
+    }
+    muteBtn.addEventListener('click', toggleMute);
 
     volSlider.addEventListener('input', () => {
       if (!overlayVideo) return;
       const val = parseFloat(volSlider.value);
-      overlayVideo.volume = val;
+      // Treat zero as mute so an explicit unmute restores the previous level.
+      if (val > 0) overlayVideo.volume = val;
       overlayVideo.muted  = val === 0;
       // Debounced: the slider fires continuously while dragging; we don't need
       // a GM write on every frame. Discrete mute actions use saveVolume directly.
-      saveVolumeDebounced(val, val === 0);
+      saveVolumeDebounced(overlayVideo.volume, overlayVideo.muted);
       updateVolUI();
     });
 
@@ -1119,6 +1164,12 @@
     const right = document.createElement('div');
     right.className = 'ks-ctrl-group';
 
+    const quality = document.createElement('select');
+    quality.id = 'ks-quality';
+    quality.hidden = true;
+    quality.setAttribute('aria-label', 'Video quality');
+    right.appendChild(quality);
+
     // Fullscreen
     const fsBtn = document.createElement('button');
     fsBtn.id        = 'ks-fs-btn';
@@ -1140,7 +1191,7 @@
     const HANDLED_KEYS = new Set(['Space', 'KeyM', 'KeyF', 'KeyL']);
     const onKeyDown = (e) => {
       const tag = e.target.tagName;
-      if (tag === 'INPUT' || tag === 'TEXTAREA' || e.target.isContentEditable) return;
+      if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || e.target.isContentEditable) return;
       if (!overlayVideo) return;
       if (!HANDLED_KEYS.has(e.code)) return;
       e.preventDefault();
@@ -1149,11 +1200,7 @@
       if (e.code === 'Space') {
         overlayVideo.paused ? overlayVideo.play().catch(() => {}) : overlayVideo.pause();
       }
-      if (e.code === 'KeyM') {
-        overlayVideo.muted = !overlayVideo.muted;
-        saveVolume(overlayVideo.volume, overlayVideo.muted);
-        updateVolUI();
-      }
+      if (e.code === 'KeyM') toggleMute();
       if (e.code === 'KeyF') toggleFullscreen();
       if (e.code === 'KeyL') syncToLive();
     };
@@ -1168,7 +1215,7 @@
 
     _syncVolUI(volumeCache.volume, volumeCache.muted);
 
-    return { bar, syncVolUI: _syncVolUI };
+    return { bar, quality, syncVolUI: _syncVolUI };
 
     function _syncVolUI(v, m) {
       setIcon(muteBtn, (m || v === 0) ? 'volumeMute' : v < 0.5 ? 'volumeLow' : 'volumeHigh');
@@ -1236,7 +1283,7 @@
       objectFit: 'contain',
     });
 
-    const { bar: controlBar, syncVolUI: builtSyncVolUI } = buildControlBar();
+    const { bar: controlBar, quality, syncVolUI: builtSyncVolUI } = buildControlBar();
     syncVolUI = builtSyncVolUI;
 
     overlayContainer.appendChild(overlayVideo);
@@ -1286,6 +1333,7 @@
     resizeObserver.observe(playerContainer);
 
     startTheatreObserver(playerContainer);
+    return quality;
   }
 
   // ─── Theatre mode observer ────────────────────────────────────────────────
@@ -1463,6 +1511,8 @@
         :hover:not(#ks-overlay-container) > #ks-ui-panel,
         #ks-ui-panel:focus-within,
         #ks-controls.ks-visible,
+        #ks-overlay-container:hover > #ks-controls,
+        #ks-controls:has(#ks-quality:focus-visible),
         #ks-ui-panel.ks-visible {
           opacity: 1 !important;
           pointer-events: auto !important;
@@ -1518,6 +1568,35 @@
           margin-left: 8px;
           user-select: none;
           flex-shrink: 0;
+        }
+
+        #ks-controls { container-type: inline-size; }
+        #ks-quality {
+          color-scheme: dark;
+          font: 600 12px/1.4 'Inter', sans-serif;
+          color: white;
+          background: #18181be6;
+          border: 1px solid #ffffff45;
+          border-radius: 5px;
+          cursor: pointer;
+          height: 30px;
+          max-width: 180px;
+          margin: 0 4px;
+          padding: 0 6px;
+          text-overflow: ellipsis;
+        }
+        #ks-quality:hover, #ks-quality:focus-visible { border-color: #53fc18; }
+        #ks-quality option { color: white; background: #18181b; }
+        #ks-quality option:checked { color: #53fc18; }
+        @container (max-width: 480px) {
+          #ks-vol-slider { width: 40px; }
+          #ks-live-badge { display: none; }
+          .ks-ctrl-btn { width: 30px; padding: 4px; }
+          #ks-quality { font-size: 11px; max-width: min(170px, 100cqw - 186px); }
+        }
+        @container (max-width: 340px) {
+          #ks-vol-slider { display: none; }
+          #ks-quality { max-width: min(170px, 100cqw - 136px); }
         }
 
         /* ── Toasts & overlays ── */
@@ -1840,10 +1919,10 @@
       return;
     }
 
-    mountOverlay(playerContainer, twitchVideo);
+    const quality = mountOverlay(playerContainer, twitchVideo);
     startWatchdog(playerContainer);
     startLiveCheck(kickUsername);
-    startHlsPlayback(hlsUrl);
+    startHlsPlayback(hlsUrl, quality);
   }
 
   // ─── Navigation & Lifecycle ───────────────────────────────────────────────

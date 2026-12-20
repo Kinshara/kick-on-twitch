@@ -90,12 +90,18 @@ async function browser(storage = {}, allowPlayback) {
       stats = { loading: {} };
       destroy() {}
     } };
-    static Events = { MANIFEST_PARSED: 'manifest', ERROR: 'error' };
+    static Events = {
+      MANIFEST_PARSED: 'manifest', ERROR: 'error',
+      LEVEL_SWITCHED: 'switched', LEVELS_UPDATED: 'updated',
+    };
+    static variants = [];
+    levels = Hls.variants;
+    currentLevel = -1;
     static isSupported() { return true; }
     constructor(config) { Hls.instance = this; Hls.Loader = config.loader; }
     on(name, fn) { this[name] = fn; }
     loadSource() {}
-    attachMedia() { this.manifest(); }
+    attachMedia() { this.manifest('manifest', { levels: this.levels }); }
     destroy() {}
   }
   vm.runInNewContext(source, {
@@ -121,6 +127,87 @@ async function browser(storage = {}, allowPlayback) {
   }
   return { get, requests, reply, go, video, Hls, timers, storage, replacePlayer };
 }
+
+function level(height, frameRate = 30) {
+  return { height, frameRate, attrs: { 'FRAME-RATE': String(frameRate) } };
+}
+
+async function stream(variants, storage = {}) {
+  const page = await browser(storage);
+  page.Hls.variants = variants;
+  await page.reply(live);
+  const menu = page.get('quality');
+  const choose = value => {
+    assert.ok(menu.children.some(option => option.value === value), 'missing option ' + value);
+    menu.value = value;
+    menu.dispatchEvent(new Event('change'));
+  };
+  return { ...page, menu, choose, hls: page.Hls.instance };
+}
+
+test('Best Available picks the highest resolution and frame rate, ignoring audio-only levels', async () => {
+  const variants = [
+    level(0, 0), level(1080, 60), level(1440, 30),
+    { ...level(1440, 59.94), bitrate: 8_000_000 },
+    { ...level(1440, 60), bitrate: 6_000_000 },
+  ];
+  for (const storage of [{}, { ksQuality: 'invalid' }]) {
+    const { menu, hls } = await stream(variants, storage);
+    assert.equal(menu.value, 'best');
+    assert.equal(hls.nextLevel, 3);
+    assert.deepEqual(menu.children.map(o => o.value), ['best', 'auto', '1440p60', '1440p30', '1080p60']);
+  }
+});
+
+test('Auto tracks the playing resolution, survives reload, and can return to Best', async () => {
+  const variants = [level(480), level(720, 60)];
+  const { menu, choose, hls, storage, get } = await stream(variants);
+  const video = get('overlay-video');
+  choose('auto');
+  assert.equal(hls.nextLevel, -1);
+  for (const index of [0, 1]) {
+    hls.currentLevel = index;
+    hls.switched('switched', { level: index });
+    const auto = menu.children.find(option => option.value === 'auto');
+    assert.match(auto.textContent, new RegExp(variants[index].height + 'p'));
+    assert.equal(menu.value, 'auto');
+  }
+  assert.equal(get('overlay-video'), video);
+  const reload = await stream(variants, storage);
+  assert.equal(reload.menu.value, 'auto');
+  assert.equal(reload.hls.nextLevel, -1);
+  reload.choose('best');
+  assert.equal(reload.hls.nextLevel, 1);
+  assert.equal(storage.ksQuality, 'best');
+});
+
+test('manual quality follows resolution and FPS across channels without saving a fallback', async () => {
+  const { choose, hls, storage, get, go, Hls, reply } =
+    await stream([level(720), level(720, 60), level(1080, 60)]);
+  choose('720p60');
+  assert.equal(hls.nextLevel, 1);
+  await go('two');
+  assert.ok(!get('quality'));
+  Hls.variants = [level(360), level(480), level(1080)];
+  await reply(live);
+  assert.equal(get('quality').value, '480p30');
+  choose('auto'); // Detached controls must not overwrite the active preference.
+  assert.equal(storage.ksQuality, '720p60');
+  const next = Hls.instance;
+  next.levels = [level(480), level(720), level(1080)];
+  next.updated('updated', { levels: next.levels });
+  assert.equal(get('quality').value, '720p30');
+  next.levels = [level(480), level(720), level(720, 60), level(1080)];
+  next.updated('updated', { levels: next.levels });
+  assert.equal(next.nextLevel, 2);
+  assert.equal(get('quality').value, '720p60');
+});
+
+test('a single video quality offers no selector', async () => {
+  const { menu, get } = await stream([level(0, 0), level(720)]);
+  assert.ok(!menu || menu.hidden);
+  assert.equal(get('badge-label').textContent, 'KICK');
+});
 
 test('starts with saved audio when permitted, without a second click', async () => {
   const attempts = [];
@@ -229,6 +316,21 @@ test('old channel poll cannot end a new stream', async () => {
   assert.ok(get('overlay-video'));
 });
 
+test('unmuting after dragging to zero restores and saves the last audible volume', async () => {
+  const { get, reply, storage } = await browser();
+  await reply(live);
+  const slider = get('vol-slider');
+  for (const value of ['0.3', '0']) {
+    slider.value = value;
+    slider.dispatchEvent(new Event('input'));
+  }
+  assert.equal(get('overlay-video').muted, true);
+  get('mute-btn').click();
+  assert.equal(get('overlay-video').volume, 0.3);
+  assert.equal(get('overlay-video').muted, false);
+  assert.deepEqual(JSON.parse(storage.ksVolume), { volume: 0.3, muted: false });
+});
+
 test('mute supersedes pending slider write and teardown cancels retry', async () => {
   const { Hls, get, reply, timers, storage } = await browser();
   await reply(live);
@@ -283,6 +385,7 @@ test('native playback uses saved settings and restores Twitch on media error', a
   Hls.isSupported = () => false;
   await reply(live);
   const native = get('overlay-video');
+  assert.ok(!get('quality') || get('quality').hidden);
   assert.equal(native.volume, 0.4);
   assert.ok(native.muted);
   assert.equal(native.src, live.playback_url);
